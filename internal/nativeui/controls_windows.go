@@ -266,7 +266,7 @@ func (a *App) createControls() {
 
 	a.lblCfgRetries = a.addLabel("重试次数", 3, false)
 	a.hlpCfgRetry = a.addHelpBadge(idHelpCfgRetry, 3, "网络容错与停滞判定参数",
-		"· 重试次数 / 底层重试：对应 rclone --retries 与 --low-level-retries，应对公网抖动。\r\n· 传输超时 / 连接超时：单次 IO 与建连超时秒数。\r\n· 停滞判定：连续超过该秒数无新字节推进时，状态栏提示「等待中」。")
+		"· 重试次数 / 底层重试：对应 rclone --retries 与 --low-level-retries，应对公网抖动。\r\n· 传输超时 / 连接超时：单次 IO 空闲及等待响应头超时秒数（直连建议 600 秒；经 OpenList 网关缓存上传大分片时需等待网盘落盘，建议 3600 秒）。\r\n· 停滞判定：连续超过该秒数无新字节推进时，状态栏提示「等待中」。")
 	a.editCfgRetries = a.addEdit(idEditCfgRetries, 3, "10", 0)
 	a.lblCfgLowRetries = a.addLabel("底层重试", 3, false)
 	a.editCfgLowRetries = a.addEdit(idEditCfgLowRetries, 3, "20", 0)

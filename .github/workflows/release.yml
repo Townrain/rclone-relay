@@ -114,7 +114,14 @@ jobs:
           }
           $zipPath = '_openlist_dl\openlist.zip'
           Invoke-WebRequest -Uri $env:OPENLIST_URL -OutFile $zipPath -Headers $headers -UseBasicParsing
-          $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $fs = [System.IO.File]::OpenRead((Resolve-Path $zipPath).Path)
+          try {
+            $actualSha = ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToLowerInvariant()
+          } finally {
+            $fs.Dispose()
+            $sha.Dispose()
+          }
           $expectedSha = $env:OPENLIST_SHA256
           if (-not $expectedSha -and $env:OPENLIST_CHECKSUM_URL) {
             $csResp = Invoke-WebRequest -Uri $env:OPENLIST_CHECKSUM_URL -Headers $headers -UseBasicParsing

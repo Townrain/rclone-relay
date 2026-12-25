@@ -22,7 +22,7 @@
     "bwlimit": "0",
     "retries": 10,
     "low_level_retries": 20,
-    "timeout_sec": 600,
+    "timeout_sec": 3600,
     "contimeout_sec": 60,
     "stall_seconds": 20
   },

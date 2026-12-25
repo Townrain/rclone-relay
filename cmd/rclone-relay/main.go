@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -378,7 +379,7 @@ func cmdUpload(args []string) error {
 		return err
 	}
 
-	var lastPrint time.Time
+	printer := &cliProgressPrinter{}
 	res, err := engine.Upload(ctx, client, engine.UploadRequest{
 		TaskID:        fmt.Sprintf("cli-%d", time.Now().Unix()),
 		SourcePath:    *src,
@@ -387,19 +388,7 @@ func cmdUpload(args []string) error {
 		LogDir:        filepath.Join(baseDir, "logs"),
 		ProtectedDirs: []string{baseDir},
 	}, func(snap engine.ProgressSnapshot) {
-		if !snap.Active || time.Since(lastPrint) >= time.Second {
-			lastPrint = time.Now()
-			spd := "-"
-			if snap.Stalled {
-				spd = "等待中"
-			} else if snap.SpeedBps >= 1024 {
-				spd = config.FormatBytes(int64(snap.SpeedBps)) + "/s"
-			}
-			fmt.Printf("[%s] %.1f%% (%s / %s) 速度:%s %s\n",
-				snap.Phase, snap.Percent,
-				config.FormatBytes(snap.DoneBytes), config.FormatBytes(snap.TotalBytes),
-				spd, snap.Message)
-		}
+		printer.PrintUpload(snap)
 	})
 	if err != nil {
 		return err
@@ -467,7 +456,7 @@ func cmdRestore(args []string) error {
 	if expHash == "" {
 		expHash = strings.TrimSpace(*expectedMD5)
 	}
-	var lastPrint time.Time
+	printer := &cliProgressPrinter{}
 	res, err := engine.Restore(ctx, client, engine.RestoreRequest{
 		TaskID:      fmt.Sprintf("cli-rs-%d", time.Now().Unix()),
 		RemoteDir:   target,
@@ -476,13 +465,7 @@ func cmdRestore(args []string) error {
 		ExpectedMD5: expHash,
 		StallSec:    prof.Transfer.StallSeconds,
 	}, func(snap engine.ProgressSnapshot) {
-		if !snap.Active || time.Since(lastPrint) >= time.Second {
-			lastPrint = time.Now()
-			fmt.Printf("[%s] %.1f%% (%s / %s) %s\n",
-				snap.Phase, snap.Percent,
-				config.FormatBytes(snap.DoneBytes), config.FormatBytes(snap.TotalBytes),
-				snap.Message)
-		}
+		printer.PrintRestore(snap)
 	})
 	if err != nil {
 		return err
@@ -665,4 +648,68 @@ func cmdClean(args []string) error {
 		fmt.Printf("提示: %s\n", n)
 	}
 	return nil
+}
+
+// cliProgressPrinter throttles repetitive CLI status lines (1s while progressing,
+// 15s when stalled at identical bytes/phase such as waiting for OpenList upstream commit)
+// while always printing phase transitions and terminal snapshots immediately.
+type cliProgressPrinter struct {
+	mu        sync.Mutex
+	lastPrint time.Time
+	lastPhase string
+	lastDone  int64
+	lastMsg   string
+}
+
+func (p *cliProgressPrinter) shouldPrint(snap engine.ProgressSnapshot) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	changed := snap.Phase != p.lastPhase || snap.Message != p.lastMsg
+	unchangedBytes := snap.DoneBytes == p.lastDone && !changed
+	if !snap.Active || changed {
+		p.lastPrint = now
+		p.lastPhase = snap.Phase
+		p.lastDone = snap.DoneBytes
+		p.lastMsg = snap.Message
+		return true
+	}
+	interval := time.Second
+	if snap.Stalled && unchangedBytes {
+		interval = 15 * time.Second
+	}
+	if now.Sub(p.lastPrint) < interval {
+		return false
+	}
+	p.lastPrint = now
+	p.lastPhase = snap.Phase
+	p.lastDone = snap.DoneBytes
+	p.lastMsg = snap.Message
+	return true
+}
+
+func (p *cliProgressPrinter) PrintUpload(snap engine.ProgressSnapshot) {
+	if !p.shouldPrint(snap) {
+		return
+	}
+	spd := "-"
+	if snap.Stalled {
+		spd = "等待中"
+	} else if snap.SpeedBps >= 1024 {
+		spd = config.FormatBytes(int64(snap.SpeedBps)) + "/s"
+	}
+	fmt.Printf("[%s] %.1f%% (%s / %s) 速度:%s %s\n",
+		snap.Phase, snap.Percent,
+		config.FormatBytes(snap.DoneBytes), config.FormatBytes(snap.TotalBytes),
+		spd, snap.Message)
+}
+
+func (p *cliProgressPrinter) PrintRestore(snap engine.ProgressSnapshot) {
+	if !p.shouldPrint(snap) {
+		return
+	}
+	fmt.Printf("[%s] %.1f%% (%s / %s) %s\n",
+		snap.Phase, snap.Percent,
+		config.FormatBytes(snap.DoneBytes), config.FormatBytes(snap.TotalBytes),
+		snap.Message)
 }

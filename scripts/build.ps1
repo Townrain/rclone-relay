@@ -37,6 +37,18 @@ function Populate-BaseStage([string]$StageDir) {
     }
 }
 
+function Get-FileSHA256Hex([string]$FilePath) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = [System.IO.File]::OpenRead($FilePath)
+    try {
+        $hashBytes = $sha.ComputeHash($fs)
+        return ([BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $fs.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Fetch-OfficialOpenListExe([string]$DestDir, [string]$PinVersion = '') {
     $headers = @{ 'User-Agent' = 'rclone-relay-builder' }
     if ($env:GITHUB_TOKEN) {
@@ -65,7 +77,7 @@ function Fetch-OfficialOpenListExe([string]$DestDir, [string]$PinVersion = '') {
     New-Item -ItemType Directory -Force -Path $tmpExt | Out-Null
     Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpZip -Headers $headers -UseBasicParsing
 
-    $actualSha = (Get-FileHash -Path $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualSha = Get-FileSHA256Hex $tmpZip
     $expectedSha = ''
     if ($asset.digest -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
         $expectedSha = $Matches[1].ToLowerInvariant()
