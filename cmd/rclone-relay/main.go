@@ -23,7 +23,7 @@ import (
 	"rclone-relay/internal/rclone"
 )
 
-var Version = "0.2.0-dev"
+var Version = "0.2.1-dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {

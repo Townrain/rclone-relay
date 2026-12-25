@@ -1,4 +1,4 @@
-VERSION ?= 0.2.0
+VERSION ?= 0.2.1
 LDFLAGS := -s -w -X main.Version=$(VERSION)
 GUI_LDFLAGS := -s -w -H=windowsgui -X main.Version=$(VERSION)
 

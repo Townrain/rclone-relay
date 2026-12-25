@@ -4,6 +4,13 @@
 
 All 118 compiled-in external Go modules have been audited for AGPL-3.0 compatibility (permissive MIT / Apache-2.0 / BSD / ISC / CC0-1.0, plus AGPL-3.0-compatible MPL-2.0 and LGPL-3.0 modules). Distributed single-file binaries (`RcloneRelay.exe`, `rclone-relay`) statically link third-party open-source Go modules listed in [go.mod](go.mod) and [go.sum](go.sum). This document provides required attribution and license notices for compiled-in dependencies.
 
+## Optional Bundled Binary (`*-with-openlist.zip` Release Archive)
+
+- **OpenList** (`OpenListTeam/OpenList`)
+  - License: **GNU Affero General Public License v3.0 (AGPL-3.0)**
+  - Upstream: https://github.com/OpenListTeam/OpenList
+  - Notice: The optional `rclone-relay-*-windows-amd64-with-openlist.zip` convenience package includes an unmodified official `openlist.exe` binary fetched directly from upstream GitHub Releases during CI packaging, with zero bundled user configuration or data.
+
 ## Core Embedded Engine
 
 - **rclone** (`github.com/rclone/rclone`)

@@ -73,16 +73,19 @@
 
 ### 1. 桌面版使用（Windows）
 
-- 从 [Releases](https://github.com/Townrain/rclone-relay/releases) 下载 `RcloneRelay-*-windows-amd64.exe`（或便携压缩包），直接双击运行，或把 `rclone.conf` 与待上传的大文件直接拖到 `RcloneRelay.exe` 图标或窗口里即可使用。
-- **便携随身最少文件**：
-  - 直连 S3 / R2 / SFTP / WebDAV：**仅需 `RcloneRelay.exe` + 您的 `rclone.conf`（共 2 个文件）**；
-  - 若经由本地 OpenList 网关中转：再将 `OpenList\` 放同级目录即可。
+- 从 [Releases](https://github.com/Townrain/rclone-relay/releases) 按需选择下载：
+  - **标准精简便携版**（`rclone-relay-*-windows-amd64-portable.zip` 或单文件 `RcloneRelay-*.exe`）：适合直连 S3 / R2 / SFTP / WebDAV 等远端，仅需 `RcloneRelay.exe` + 您的 `rclone.conf`；
+  - **含 OpenList 一体便携版**（`rclone-relay-*-windows-amd64-with-openlist.zip`）：已内置纯净官方 `OpenList\openlist.exe`（零账号数据），解压后双击 `RcloneRelay.exe` 即可一键点击「启动网关」使用（首次启动 OpenList 可在 `OpenList\` 目录运行 `openlist.exe admin set <密码>` 初始化管理密码）。
+- 支持把 `rclone.conf` 与待上传的大文件直接拖到 `RcloneRelay.exe` 图标或打开的窗口里自动识别。
 
 ### 2. 本地编译与打包（需 Go 1.26+，零 CGO）
 
 ```powershell
 # 运行全量单元测试与进程内加密/分块集成测试，编译并打包无密钥便携包
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 -RunTests -PackClean
+
+# 额外打包「含纯净官方 OpenList」的一体便携包（自动从上游 Release 拉取 openlist.exe）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 -PackClean -PackWithOpenList
 
 # 跨平台编译 Windows / Linux / macOS
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 -Target all

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-25
+
+### Added
+- **Dual Windows portable release packages**: Alongside the standard keyless portable archive (`*-windows-amd64-portable.zip`), GitHub Releases now also ship an all-in-one `*-windows-amd64-with-openlist.zip` bundle containing a clean, unmodified official `openlist.exe` fetched directly from `OpenListTeam/OpenList` during CI packaging (zero bundled user data or credentials).
+- **Local `-PackWithOpenList` support**: `scripts/build.ps1 -PackWithOpenList` builds the clean OpenList bundle locally while strictly copying only `openlist.exe`.
+- **Security & compliance documentation**: Added `SECURITY.md`, `THIRD_PARTY_NOTICES.md`, `CONTRIBUTING.md`, and sanitized GitHub Issue templates.
+
+### Changed
+- **License**: Relicensed project from MIT to **GNU AGPL-3.0** (full dependency audit confirmed all 118 compiled-in Go modules and bundled official OpenList are compatible).
+- **Dependencies & CI hardening**: Updated `golang.org/x/term` (`v0.49.0`), `golang.org/x/sys` (`v0.51.0`), and GitHub Actions (`upload-artifact@v7`, `download-artifact@v8`, `create-pull-request@v8`), and passed dynamic workflow inputs strictly via `env:`.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

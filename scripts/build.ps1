@@ -4,9 +4,11 @@
 param(
     [ValidateSet('windows/amd64', 'linux/amd64', 'darwin/arm64', 'all')]
     [string]$Target = 'windows/amd64',
-    [string]$Version = '0.2.0',
+    [string]$Version = '0.2.1',
     [switch]$RunTests,
-    [switch]$PackClean
+    [switch]$PackClean,
+    [switch]$PackWithOpenList,
+    [string]$OpenListExePath = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -17,6 +19,47 @@ New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
 function Step($m) { Write-Host ('==> ' + $m) -ForegroundColor Cyan }
 function Ok($m)   { Write-Host ('  [OK] ' + $m) -ForegroundColor Green }
+
+function Populate-BaseStage([string]$StageDir) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $StageDir 'profiles'), (Join-Path $StageDir 'config') | Out-Null
+    foreach ($exeName in @('rclone-relay.exe', 'RcloneRelay.exe')) {
+        $exe = Join-Path $BinDir $exeName
+        if (Test-Path $exe) { Copy-Item $exe $StageDir -Force }
+    }
+    Copy-Item (Join-Path $Root 'profiles\*.example.json') (Join-Path $StageDir 'profiles') -Force
+    $rcEx = Join-Path $Root 'config\rclone.conf.example'
+    if (Test-Path $rcEx) { Copy-Item $rcEx (Join-Path $StageDir 'config\rclone.conf.example') -Force }
+    Copy-Item (Join-Path $Root 'README.md') $StageDir -Force
+    foreach ($doc in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
+        $p = Join-Path $Root $doc
+        if (Test-Path $p) { Copy-Item $p $StageDir -Force }
+    }
+}
+
+function Fetch-OfficialOpenListExe([string]$DestDir) {
+    $headers = @{ 'User-Agent' = 'rclone-relay-builder' }
+    if ($env:GITHUB_TOKEN) {
+        $headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)"
+    }
+    Step '从 OpenListTeam/OpenList 官方最新 Release 拉取纯净 openlist.exe…'
+    $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/OpenListTeam/OpenList/releases/latest' -Headers $headers
+    $asset = $rel.assets | Where-Object { $_.name -eq 'openlist-windows-amd64.zip' } | Select-Object -First 1
+    if (-not $asset) {
+        $asset = $rel.assets | Where-Object { $_.name -match 'windows-amd64\.zip$' } | Select-Object -First 1
+    }
+    if (-not $asset) { throw '未在 OpenListTeam/OpenList 最新 Release 中找到 windows-amd64.zip 资产' }
+
+    $tmpZip = Join-Path $DestDir $asset.name
+    $tmpExt = Join-Path $DestDir '_ol_extract'
+    New-Item -ItemType Directory -Force -Path $tmpExt | Out-Null
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpZip -Headers $headers -UseBasicParsing
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($tmpZip, $tmpExt)
+    $found = Get-ChildItem -Path $tmpExt -Recurse -File -Filter 'openlist.exe' | Select-Object -First 1
+    if (-not $found) { throw '解压官方 OpenList 压缩包后未找到 openlist.exe' }
+    Ok ("已拉取官方纯净 OpenList $($rel.tag_name) (" + [math]::Round($found.Length / 1MB, 2) + ' MB)')
+    return $found.FullName
+}
 
 Push-Location $Root
 try {
@@ -66,21 +109,8 @@ try {
         Step '打包无密钥干净便携发布包 (dist\)'
         New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
         $stage = Join-Path $DistDir ('_stage_' + [Guid]::NewGuid().ToString('N').Substring(0, 6))
-        New-Item -ItemType Directory -Force -Path (Join-Path $stage 'profiles'), (Join-Path $stage 'config') | Out-Null
         try {
-            foreach ($exeName in @('rclone-relay.exe', 'RcloneRelay.exe')) {
-                $exe = Join-Path $BinDir $exeName
-                if (Test-Path $exe) { Copy-Item $exe $stage -Force }
-            }
-            Copy-Item (Join-Path $Root 'profiles\*.example.json') (Join-Path $stage 'profiles') -Force
-            $rcEx = Join-Path $Root 'config\rclone.conf.example'
-            if (Test-Path $rcEx) { Copy-Item $rcEx (Join-Path $stage 'config\rclone.conf.example') -Force }
-            Copy-Item (Join-Path $Root 'README.md') $stage -Force
-            $lic = Join-Path $Root 'LICENSE'
-            if (Test-Path $lic) { Copy-Item $lic $stage -Force }
-            $tpn = Join-Path $Root 'THIRD_PARTY_NOTICES.md'
-            if (Test-Path $tpn) { Copy-Item $tpn $stage -Force }
-
+            Populate-BaseStage $stage
             $zip = Join-Path $DistDir ("rclone-relay-$Version-clean.zip")
             if (Test-Path $zip) { Remove-Item $zip -Force }
             Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -88,6 +118,36 @@ try {
             Ok ("干净包已生成: $zip (" + [math]::Round((Get-Item $zip).Length / 1MB, 2) + ' MB)')
         } finally {
             Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($PackWithOpenList) {
+        Step '打包含纯净官方 OpenList 的一体便携发布包 (dist\)'
+        New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
+        $stage = Join-Path $DistDir ('_stage_ol_' + [Guid]::NewGuid().ToString('N').Substring(0, 6))
+        $dlTmp = Join-Path $DistDir ('_ol_dl_' + [Guid]::NewGuid().ToString('N').Substring(0, 6))
+        try {
+            Populate-BaseStage $stage
+            $olBin = $OpenListExePath
+            if ([string]::IsNullOrWhiteSpace($olBin)) {
+                New-Item -ItemType Directory -Force -Path $dlTmp | Out-Null
+                $olBin = Fetch-OfficialOpenListExe $dlTmp
+            } elseif (-not (Test-Path $olBin -PathType Leaf)) {
+                throw "指定的 OpenList 可执行文件不存在: $olBin"
+            }
+            # Strictly copy ONLY openlist.exe into OpenList\ — never copy any sibling data/, config, logs, or scripts.
+            $olDir = Join-Path $stage 'OpenList'
+            New-Item -ItemType Directory -Force -Path $olDir | Out-Null
+            Copy-Item $olBin (Join-Path $olDir 'openlist.exe') -Force
+
+            $zipOl = Join-Path $DistDir ("rclone-relay-$Version-with-openlist.zip")
+            if (Test-Path $zipOl) { Remove-Item $zipOl -Force }
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipOl, [IO.Compression.CompressionLevel]::Optimal, $false)
+            Ok ("含 OpenList 一体包已生成: $zipOl (" + [math]::Round((Get-Item $zipOl).Length / 1MB, 2) + ' MB)')
+        } finally {
+            Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item $dlTmp -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 } finally {

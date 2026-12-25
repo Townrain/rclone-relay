@@ -21,32 +21,49 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       rclone_version: ${{ steps.meta.outputs.rclone_version }}
+      openlist_version: ${{ steps.meta.outputs.openlist_version }}
+      openlist_url: ${{ steps.meta.outputs.openlist_url }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-      - name: Extract versions
+      - name: Extract versions & resolve latest official OpenList
         id: meta
         shell: pwsh
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           $tag = $env:INPUT_TAG
           if (-not $tag) { $tag = $env:REF_NAME }
           $ver = $tag.TrimStart('v')
           $rcloneVer = (go list -m -f '{{.Version}}' github.com/rclone/rclone).Trim()
+
+          $headers = @{
+            'User-Agent'    = 'rclone-relay-release-workflow'
+            'Authorization' = "Bearer $env:GH_TOKEN"
+          }
+          $olRel = Invoke-RestMethod -Uri 'https://api.github.com/repos/OpenListTeam/OpenList/releases/latest' -Headers $headers
+          $olAsset = $olRel.assets | Where-Object { $_.name -eq 'openlist-windows-amd64.zip' } | Select-Object -First 1
+          if (-not $olAsset) {
+            $olAsset = $olRel.assets | Where-Object { $_.name -match 'windows-amd64\.zip$' } | Select-Object -First 1
+          }
+          if (-not $olAsset) { throw 'Failed to locate openlist-windows-amd64.zip in latest OpenList release' }
+
           "version=$ver" >> $env:GITHUB_OUTPUT
           "rclone_version=$rcloneVer" >> $env:GITHUB_OUTPUT
+          "openlist_version=$($olRel.tag_name)" >> $env:GITHUB_OUTPUT
+          "openlist_url=$($olAsset.browser_download_url)" >> $env:GITHUB_OUTPUT
       - name: Run go vet & tests
         run: |
           go vet ./...
           go test -v ./...
 
   build-windows:
-    name: Build Windows (GUI + CLI + Portable ZIP)
+    name: Build Windows (GUI + CLI + Portable & OpenList ZIPs)
     needs: verify
     runs-on: windows-latest
     steps:
@@ -57,17 +74,35 @@ jobs:
           cache: true
       - name: Generate Windows resource (.syso)
         run: go run scripts/gen-rsrc.go -out cmd/rclone-relay/rsrc_windows_amd64.syso
+      - name: Download clean official OpenList binary
+        shell: pwsh
+        env:
+          OPENLIST_URL: ${{ needs.verify.outputs.openlist_url }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force -Path _openlist_dl, _openlist_ext | Out-Null
+          $headers = @{
+            'User-Agent'    = 'rclone-relay-release-workflow'
+            'Authorization' = "Bearer $env:GH_TOKEN"
+          }
+          Invoke-WebRequest -Uri $env:OPENLIST_URL -OutFile '_openlist_dl\openlist.zip' -Headers $headers -UseBasicParsing
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path '_openlist_dl\openlist.zip').Path, (Resolve-Path '_openlist_ext').Path)
+          $exe = Get-ChildItem -Path '_openlist_ext' -Recurse -File -Filter 'openlist.exe' | Select-Object -First 1
+          if (-not $exe) { throw 'openlist.exe not found inside official archive' }
+          Copy-Item $exe.FullName '_openlist_dl\openlist.exe' -Force
       - name: Build & Package Windows Release
         shell: pwsh
         env:
           PKG_VERSION: ${{ needs.verify.outputs.version }}
         run: |
           $ver = $env:PKG_VERSION
-          ./scripts/build.ps1 -Target windows/amd64 -Version $ver -PackClean
+          ./scripts/build.ps1 -Target windows/amd64 -Version $ver -PackClean -PackWithOpenList -OpenListExePath '_openlist_dl\openlist.exe'
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           Copy-Item bin\RcloneRelay.exe  "release-assets\RcloneRelay-$ver-windows-amd64.exe"
           Copy-Item bin\rclone-relay.exe "release-assets\rclone-relay-$ver-windows-amd64.exe"
           Copy-Item "dist\rclone-relay-$ver-clean.zip" "release-assets\rclone-relay-$ver-windows-amd64-portable.zip"
+          Copy-Item "dist\rclone-relay-$ver-with-openlist.zip" "release-assets\rclone-relay-$ver-windows-amd64-with-openlist.zip"
       - uses: actions/upload-artifact@v7
         with:
           name: assets-windows
@@ -126,8 +161,10 @@ jobs:
           name: "Rclone Relay v${{ needs.verify.outputs.version }} (rclone ${{ needs.verify.outputs.rclone_version }})"
           generate_release_notes: true
           body: |
-            ### Embedded Engine
+            ### Embedded Engine & Bundled Components
             - **rclone**: `${{ needs.verify.outputs.rclone_version }}` (compiled directly into the single binary; zero external `rclone.exe` required)
-            - **Windows GUI**: `RcloneRelay-${{ needs.verify.outputs.version }}-windows-amd64.exe` (pure native Win32, zero browser/WebView2, drag-and-drop `rclone.conf` auto-detection)
-            - **Portable Package**: `rclone-relay-${{ needs.verify.outputs.version }}-windows-amd64-portable.zip` (keyless clean bundle)
+            - **Windows Standalone GUI**: `RcloneRelay-${{ needs.verify.outputs.version }}-windows-amd64.exe` (pure native Win32, zero browser/WebView2, drag-and-drop `rclone.conf` auto-detection)
+            - **Windows Portable ZIP (Standard)**: `rclone-relay-${{ needs.verify.outputs.version }}-windows-amd64-portable.zip` (keyless clean bundle without OpenList)
+            - **Windows Portable ZIP (All-in-One with OpenList)**: `rclone-relay-${{ needs.verify.outputs.version }}-windows-amd64-with-openlist.zip` (includes clean unmodified official [OpenList](https://github.com/OpenListTeam/OpenList) `${{ needs.verify.outputs.openlist_version }}` under `OpenList\openlist.exe`, zero credentials/data)
+            - **License**: GNU AGPL-3.0 (see `LICENSE` & `THIRD_PARTY_NOTICES.md`)
           files: all-assets/*
