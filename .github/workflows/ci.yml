@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    name: Test & Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Generate Windows resource (.syso)
+        if: runner.os == 'Windows'
+        run: go run scripts/gen-rsrc.go -out cmd/rclone-relay/rsrc_windows_amd64.syso
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Run unit & embedded rclone E2E tests
+        run: go test -v ./...
+
+      - name: Build Windows native GUI + CLI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/build.ps1 -Target windows/amd64 -Version "ci-${{ github.run_number }}" -PackClean
+
+      - name: Cross-compile Linux & macOS CLI
+        if: runner.os == 'Linux'
+        run: |
+          CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/rclone-relay-linux-amd64 ./cmd/rclone-relay
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o bin/rclone-relay-darwin-arm64 ./cmd/rclone-relay
+          ./bin/rclone-relay-linux-amd64 version

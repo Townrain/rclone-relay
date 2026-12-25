@@ -1,0 +1,28 @@
+# ============================================================
+#  rclone.conf 配置模板（复制为 rclone.conf 并填入真实凭据）
+#  重要：真实 rclone.conf 已被 .gitignore 排除，切勿提交到仓库！
+#
+#  层序示例：mychunk (chunker) -> mycrypt (crypt) -> mywebdav (webdav)
+#  注意：chunker 仅对「严格大于 chunk_size」且被实际切片的文件返回 md5；
+#        小于等于 chunk_size 的文件 md5sum 返回空串，需配合流式回读校验。
+# ============================================================
+
+[mywebdav]
+type = webdav
+url = http://127.0.0.1:5244/dav
+vendor = other
+user = <WebDAV 用户名>
+pass = <请用 rclone obscure 加密后的 WebDAV 密码>
+
+[mycrypt]
+type = crypt
+remote = mywebdav:vault
+filename_encryption = standard
+directory_name_encryption = true
+password = <请用 rclone obscure 加密后的主加密密码（丢失将永久无法解密）>
+password2 = <请用 rclone obscure 加密后的盐值（可选但强烈建议设置）>
+
+[mychunk]
+type = chunker
+remote = mycrypt:
+chunk_size = 2G

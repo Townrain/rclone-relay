@@ -1,0 +1,39 @@
+{
+  "name": "通用直连（无网关）",
+  "description": "适用于 S3 / R2 / B2 / SFTP / 自建 WebDAV / Google Drive 等标准 rclone 远端",
+  "rclone": {
+    "binary_path": "",
+    "config_path": "",
+    "cache_dir": "",
+    "remote": "",
+    "remote_path": "backups",
+    "chunk_check_remote": ""
+  },
+  "transfer": {
+    "slice_mode": "auto",
+    "slice_threshold": "0",
+    "slice_size": "4G",
+    "hard_max_slice": "0",
+    "resume": true,
+    "verify_mode": "full",
+    "delete_local": false,
+    "transfers": 3,
+    "bwlimit": "0",
+    "retries": 10,
+    "low_level_retries": 20,
+    "timeout_sec": 600,
+    "contimeout_sec": 60,
+    "stall_seconds": 20
+  },
+  "gateway": {
+    "type": "none",
+    "name": "",
+    "host": "",
+    "port": 0,
+    "health_path": "",
+    "start_command": "",
+    "start_args": [],
+    "work_dir": "",
+    "startup_timeout_sec": 15
+  }
+}

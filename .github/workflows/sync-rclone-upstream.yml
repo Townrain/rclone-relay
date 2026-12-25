@@ -1,0 +1,201 @@
+name: Auto-Sync Embedded rclone & Package
+
+on:
+  schedule:
+    # Run daily at 04:00 UTC (12:00 Asia/Shanghai)
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "Force rebuild & upload package even if rclone is already up to date"
+        required: false
+        default: false
+        type: boolean
+      auto_publish_release:
+        description: "Auto-commit to main and publish a GitHub Release when a new rclone version is found"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-rclone-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync-rclone:
+    name: Check Upstream rclone, Test & Repackage
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Detect upstream rclone release
+        id: check
+        shell: pwsh
+        run: |
+          $current = (go list -m -f '{{.Version}}' github.com/rclone/rclone).Trim()
+          $latest  = (go list -m -f '{{.Version}}' github.com/rclone/rclone@latest).Trim()
+          Write-Host "Current embedded rclone: $current"
+          Write-Host "Latest  upstream rclone: $latest"
+          $updated = ($current -ne $latest)
+          "current=$current" >> $env:GITHUB_OUTPUT
+          "latest=$latest"   >> $env:GITHUB_OUTPUT
+          "updated=$($updated.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          if (-not $updated) {
+            "### Embedded rclone is already up to date (`$current`)" >> $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Upgrade github.com/rclone/rclone in go.mod
+        if: steps.check.outputs.updated == 'true'
+        shell: pwsh
+        run: |
+          $latest = "${{ steps.check.outputs.latest }}"
+          go get "github.com/rclone/rclone@$latest"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go mod tidy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run go vet & full test suite
+        if: steps.check.outputs.updated == 'true' || github.event.inputs.force_build == 'true'
+        shell: pwsh
+        run: |
+          go run scripts/gen-rsrc.go -out cmd/rclone-relay/rsrc_windows_amd64.syso
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -v ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows & cross-platform packages
+        id: build
+        if: steps.check.outputs.updated == 'true' || github.event.inputs.force_build == 'true'
+        shell: pwsh
+        run: |
+          $rcloneVer = "${{ steps.check.outputs.latest }}"
+          $dateTag = (Get-Date).ToUniversalTime().ToString("yyyy.MM.dd")
+          $baseVer = "0.2.0"
+          $mkMatch = Select-String -Path Makefile -Pattern '^VERSION\s*\?=\s*(.+)$' | Select-Object -First 1
+          if ($mkMatch -and $mkMatch.Matches.Count -gt 0) {
+            $baseVer = $mkMatch.Matches[0].Groups[1].Value.Trim()
+          }
+          $pkgVer = "$baseVer-rclone-$rcloneVer"
+          "pkg_version=$pkgVer" >> $env:GITHUB_OUTPUT
+          "release_tag=v$pkgVer" >> $env:GITHUB_OUTPUT
+
+          ./scripts/build.ps1 -Target windows/amd64 -Version $pkgVer -PackClean
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Cross-compile Linux/macOS CLI and package consistent .tar.gz archives matching release.yml
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "linux";  $env:GOARCH = "amd64"
+          go build -trimpath -ldflags "-s -w -X main.Version=$pkgVer" -o bin\rclone-relay-linux-amd64 ./cmd/rclone-relay
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:GOOS = "darwin"; $env:GOARCH = "arm64"
+          go build -trimpath -ldflags "-s -w -X main.Version=$pkgVer" -o bin\rclone-relay-darwin-arm64 ./cmd/rclone-relay
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED -ErrorAction SilentlyContinue
+
+          New-Item -ItemType Directory -Force -Path bot-release, stage_linux, stage_darwin | Out-Null
+          Copy-Item bin\RcloneRelay.exe  "bot-release\RcloneRelay-$pkgVer-windows-amd64.exe"
+          Copy-Item bin\rclone-relay.exe "bot-release\rclone-relay-$pkgVer-windows-amd64.exe"
+          Copy-Item "dist\rclone-relay-$pkgVer-clean.zip" "bot-release\rclone-relay-$pkgVer-windows-amd64-portable.zip"
+
+          Copy-Item bin\rclone-relay-linux-amd64 stage_linux\rclone-relay
+          Copy-Item README.md, LICENSE stage_linux\
+          Copy-Item -Recurse profiles, config stage_linux\
+          tar -czf "bot-release/rclone-relay-$pkgVer-linux-amd64.tar.gz" -C stage_linux .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Copy-Item bin\rclone-relay-darwin-arm64 stage_darwin\rclone-relay
+          Copy-Item README.md, LICENSE stage_darwin\
+          Copy-Item -Recurse profiles, config stage_darwin\
+          tar -czf "bot-release/rclone-relay-$pkgVer-darwin-arm64.tar.gz" -C stage_darwin .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Remove-Item -Recurse -Force stage_linux, stage_darwin -ErrorAction SilentlyContinue
+
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $lines = foreach ($f in (Get-ChildItem bot-release -File | Sort-Object Name)) {
+            $hex = ([BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($f.FullName))) -replace '-', '').ToLowerInvariant()
+            "$hex  $($f.Name)"
+          }
+          $sha.Dispose()
+          Set-Content -Path bot-release\SHA256SUMS.txt -Value ($lines -join "`n") -Encoding UTF8
+
+          "### Built Package for rclone `$rcloneVer` ($dateTag)" >> $env:GITHUB_STEP_SUMMARY
+          "``````" >> $env:GITHUB_STEP_SUMMARY
+          $lines >> $env:GITHUB_STEP_SUMMARY
+          "``````" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload built release artifacts
+        if: steps.check.outputs.updated == 'true' || github.event.inputs.force_build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rclone-relay-${{ steps.check.outputs.latest }}
+          path: bot-release/*
+          retention-days: 30
+
+      # Mode 1 (Default safe mode): Open/update a PR with upgraded go.mod + go.sum
+      - name: Create or update PR for embedded rclone upgrade
+        if: steps.check.outputs.updated == 'true' && github.event.inputs.auto_publish_release != 'true' && vars.AUTO_RELEASE_ON_RCLONE_UPDATE != 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          commit-message: "chore(deps): upgrade embedded rclone to ${{ steps.check.outputs.latest }}"
+          branch: "bot/update-rclone"
+          delete-branch: true
+          title: "chore(deps): upgrade embedded rclone ${{ steps.check.outputs.current }} -> ${{ steps.check.outputs.latest }}"
+          body: |
+            ## Automated Embedded rclone Sync Bot
+
+            - **Previous rclone**: `${{ steps.check.outputs.current }}`
+            - **New rclone**: `${{ steps.check.outputs.latest }}`
+            - **Upstream release**: https://github.com/rclone/rclone/releases/tag/${{ steps.check.outputs.latest }}
+
+            ### Automated Verification Passed
+            - `go vet ./...`
+            - `go test -v ./...` (including in-process `crypt + chunker` E2E & `RCLONE_ENCRYPT_V0` round-trip)
+            - Windows GUI (`RcloneRelay.exe`), Windows CLI, Linux `amd64`, and macOS `arm64` build & packaging verified.
+            - Pre-built packages are attached to the workflow run artifacts.
+
+            > Tip: To auto-commit and immediately publish a GitHub Release on every new rclone version without manual PR merge, set repository variable `AUTO_RELEASE_ON_RCLONE_UPDATE=true`.
+          add-paths: |
+            go.mod
+            go.sum
+
+      # Mode 2 (Hands-free auto-release mode): Enable by setting repo var AUTO_RELEASE_ON_RCLONE_UPDATE=true
+      - name: Commit go.mod/go.sum and tag release
+        if: steps.check.outputs.updated == 'true' && (github.event.inputs.auto_publish_release == 'true' || vars.AUTO_RELEASE_ON_RCLONE_UPDATE == 'true')
+        shell: pwsh
+        run: |
+          git config user.name  "rclone-relay-bot[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add go.mod go.sum
+          git commit -m "chore(deps): upgrade embedded rclone to ${{ steps.check.outputs.latest }}"
+          git tag -a "${{ steps.build.outputs.release_tag }}" -m "Auto-release with embedded rclone ${{ steps.check.outputs.latest }}"
+          git push origin HEAD --follow-tags
+
+      - name: Publish GitHub Release automatically
+        if: steps.check.outputs.updated == 'true' && (github.event.inputs.auto_publish_release == 'true' || vars.AUTO_RELEASE_ON_RCLONE_UPDATE == 'true')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.build.outputs.release_tag }}
+          name: "Rclone Relay (rclone ${{ steps.check.outputs.latest }})"
+          body: |
+            Automated build triggered by upstream **rclone `${{ steps.check.outputs.latest }}`** release.
+
+            - Upgraded embedded `github.com/rclone/rclone` from `${{ steps.check.outputs.current }}` to `${{ steps.check.outputs.latest }}`
+            - Upstream changelog: https://github.com/rclone/rclone/releases/tag/${{ steps.check.outputs.latest }}
+            - All unit & in-process E2E tests passed on `windows-latest`.
+          files: bot-release/*

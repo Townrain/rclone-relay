@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify Tests
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      rclone_version: ${{ steps.meta.outputs.rclone_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Extract versions
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart('v')
+          $rcloneVer = (go list -m -f '{{.Version}}' github.com/rclone/rclone).Trim()
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "rclone_version=$rcloneVer" >> $env:GITHUB_OUTPUT
+      - name: Run go vet & tests
+        run: |
+          go vet ./...
+          go test -v ./...
+
+  build-windows:
+    name: Build Windows (GUI + CLI + Portable ZIP)
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Generate Windows resource (.syso)
+        run: go run scripts/gen-rsrc.go -out cmd/rclone-relay/rsrc_windows_amd64.syso
+      - name: Build & Package Windows Release
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.verify.outputs.version }}"
+          ./scripts/build.ps1 -Target windows/amd64 -Version $ver -PackClean
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item bin\RcloneRelay.exe  "release-assets\RcloneRelay-$ver-windows-amd64.exe"
+          Copy-Item bin\rclone-relay.exe "release-assets\rclone-relay-$ver-windows-amd64.exe"
+          Copy-Item "dist\rclone-relay-$ver-clean.zip" "release-assets\rclone-relay-$ver-windows-amd64-portable.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-windows
+          path: release-assets/*
+
+  build-unix:
+    name: Build Linux & macOS CLI
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build Linux & macOS archives
+        run: |
+          VER="${{ needs.verify.outputs.version }}"
+          mkdir -p release-assets stage_linux stage_darwin
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.Version=${VER}" -o stage_linux/rclone-relay ./cmd/rclone-relay
+          cp README.md LICENSE stage_linux/
+          cp -r profiles config stage_linux/
+          tar -czf "release-assets/rclone-relay-${VER}-linux-amd64.tar.gz" -C stage_linux .
+
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.Version=${VER}" -o stage_darwin/rclone-relay ./cmd/rclone-relay
+          cp README.md LICENSE stage_darwin/
+          cp -r profiles config stage_darwin/
+          tar -czf "release-assets/rclone-relay-${VER}-darwin-arm64.tar.gz" -C stage_darwin .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-unix
+          path: release-assets/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, build-windows, build-unix]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: all-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: "Rclone Relay v${{ needs.verify.outputs.version }} (rclone ${{ needs.verify.outputs.rclone_version }})"
+          generate_release_notes: true
+          body: |
+            ### Embedded Engine
+            - **rclone**: `${{ needs.verify.outputs.rclone_version }}` (compiled directly into the single binary; zero external `rclone.exe` required)
+            - **Windows GUI**: `RcloneRelay-${{ needs.verify.outputs.version }}-windows-amd64.exe` (pure native Win32, zero browser/WebView2, drag-and-drop `rclone.conf` auto-detection)
+            - **Portable Package**: `rclone-relay-${{ needs.verify.outputs.version }}-windows-amd64-portable.zip` (keyless clean bundle)
+          files: all-assets/*

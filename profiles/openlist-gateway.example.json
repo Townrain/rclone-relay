@@ -1,0 +1,39 @@
+{
+  "name": "OpenList 网关预设（8GB 单对象限制示例）",
+  "description": "通过本地 OpenList WebDAV 网关中转，单文件超 8GB 自动按 7GB 流式分片并启用续传",
+  "rclone": {
+    "binary_path": "",
+    "config_path": "",
+    "cache_dir": "",
+    "remote": "mychunk",
+    "remote_path": "backups",
+    "chunk_check_remote": "mycrypt"
+  },
+  "transfer": {
+    "slice_mode": "auto",
+    "slice_threshold": "8G",
+    "slice_size": "7G",
+    "hard_max_slice": "8G",
+    "resume": true,
+    "verify_mode": "full",
+    "delete_local": false,
+    "transfers": 3,
+    "bwlimit": "0",
+    "retries": 10,
+    "low_level_retries": 20,
+    "timeout_sec": 600,
+    "contimeout_sec": 60,
+    "stall_seconds": 20
+  },
+  "gateway": {
+    "type": "openlist",
+    "name": "OpenList WebDAV",
+    "host": "127.0.0.1",
+    "port": 5244,
+    "health_path": "/ping",
+    "start_command": "OpenList/openlist.exe",
+    "start_args": ["server"],
+    "work_dir": "OpenList",
+    "startup_timeout_sec": 20
+  }
+}

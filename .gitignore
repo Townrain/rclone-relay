@@ -1,0 +1,37 @@
+# ============================================================
+# Secrets & personal runtime state (NEVER commit)
+# ============================================================
+config/rclone.conf
+config/rclone.conf.*
+config/*.conf
+!config/rclone.conf.example
+config/rc-auth.json
+rclone.conf
+*.encrypted.conf
+profiles/*.local.json
+
+# Local machine OpenList mount runtime
+OpenList/
+
+# ============================================================
+# Build artifacts & release archives
+# ============================================================
+/rclone-relay
+/rclone-relay.exe
+/RcloneRelay.exe
+bin/
+dist/
+*.zip
+*.tar.gz
+*.bak
+*.bak-*
+
+# ============================================================
+# Runtime logs, caches & OS clutter
+# ============================================================
+.cache/
+logs/
+*.log
+Thumbs.db
+desktop.ini
+.DS_Store
