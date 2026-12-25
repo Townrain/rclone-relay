@@ -145,7 +145,7 @@ jobs:
 
       - name: Upload built release artifacts
         if: steps.check.outputs.updated == 'true' || github.event.inputs.force_build == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rclone-relay-${{ steps.check.outputs.latest }}
           path: bot-release/*

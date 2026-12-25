@@ -68,7 +68,7 @@ jobs:
           Copy-Item bin\RcloneRelay.exe  "release-assets\RcloneRelay-$ver-windows-amd64.exe"
           Copy-Item bin\rclone-relay.exe "release-assets\rclone-relay-$ver-windows-amd64.exe"
           Copy-Item "dist\rclone-relay-$ver-clean.zip" "release-assets\rclone-relay-$ver-windows-amd64-portable.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: assets-windows
           path: release-assets/*
@@ -99,7 +99,7 @@ jobs:
           cp README.md LICENSE THIRD_PARTY_NOTICES.md stage_darwin/
           cp -r profiles config stage_darwin/
           tar -czf "release-assets/rclone-relay-${VER}-darwin-arm64.tar.gz" -C stage_darwin .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: assets-unix
           path: release-assets/*
