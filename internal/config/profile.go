@@ -186,6 +186,9 @@ func (p *Profile) Validate() error {
 	default:
 		return fmt.Errorf("无效的校验档位: %q（可选: full / sample / quick / none）", p.Transfer.VerifyMode)
 	}
+	if p.Transfer.DeleteLocal && p.Transfer.VerifyMode == "none" {
+		return errors.New("启用「校验通过后删除本地源文件」时，不允许将校验档位设为 none（不校验）")
+	}
 	if p.Transfer.ParityShards < 0 {
 		p.Transfer.ParityShards = 0
 	}

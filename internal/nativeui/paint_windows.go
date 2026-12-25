@@ -254,7 +254,11 @@ func (a *App) paintTelemetryContent(hdc uintptr) {
 		"剩余: " + formatETA(snap.EtaSec),
 	}
 	if snap.SliceTotal > 0 && (snap.Mode == "slice" || snap.Mode == "restore") {
-		s := fmt.Sprintf("分片 %d/%d", snap.SliceIndex, snap.SliceTotal)
+		label := "分片"
+		if snap.Phase == "parity" {
+			label = "纠删片"
+		}
+		s := fmt.Sprintf("%s %d/%d", label, snap.SliceIndex, snap.SliceTotal)
 		if snap.SkippedSlices > 0 {
 			s += fmt.Sprintf("（续传跳过 %d）", snap.SkippedSlices)
 		}

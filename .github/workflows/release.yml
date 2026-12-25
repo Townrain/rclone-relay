@@ -7,8 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.1)"
+        description: "Release tag (e.g. v0.3.1)"
         required: true
+        type: string
+      openlist_version:
+        description: "Optional pinned OpenList tag (e.g. v4.2.10); leave empty for latest"
+        required: false
+        default: ""
         type: string
 
 permissions:
@@ -23,17 +28,20 @@ jobs:
       rclone_version: ${{ steps.meta.outputs.rclone_version }}
       openlist_version: ${{ steps.meta.outputs.openlist_version }}
       openlist_url: ${{ steps.meta.outputs.openlist_url }}
+      openlist_sha256: ${{ steps.meta.outputs.openlist_sha256 }}
+      openlist_checksum_url: ${{ steps.meta.outputs.openlist_checksum_url }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-      - name: Extract versions & resolve latest official OpenList
+      - name: Extract versions & resolve official OpenList release
         id: meta
         shell: pwsh
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_OL_VER: ${{ github.event.inputs.openlist_version }}
           REF_NAME: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -46,17 +54,34 @@ jobs:
             'User-Agent'    = 'rclone-relay-release-workflow'
             'Authorization' = "Bearer $env:GH_TOKEN"
           }
-          $olRel = Invoke-RestMethod -Uri 'https://api.github.com/repos/OpenListTeam/OpenList/releases/latest' -Headers $headers
+          $olApi = 'https://api.github.com/repos/OpenListTeam/OpenList/releases/latest'
+          if ($env:INPUT_OL_VER) {
+            $olVer = $env:INPUT_OL_VER.Trim()
+            if ($olVer -notmatch '^[vV]?[0-9A-Za-z._-]+$') {
+              throw "Invalid openlist_version tag: $olVer"
+            }
+            $olApi = "https://api.github.com/repos/OpenListTeam/OpenList/releases/tags/$olVer"
+          }
+          $olRel = Invoke-RestMethod -Uri $olApi -Headers $headers
           $olAsset = $olRel.assets | Where-Object { $_.name -eq 'openlist-windows-amd64.zip' } | Select-Object -First 1
           if (-not $olAsset) {
             $olAsset = $olRel.assets | Where-Object { $_.name -match 'windows-amd64\.zip$' } | Select-Object -First 1
           }
-          if (-not $olAsset) { throw 'Failed to locate openlist-windows-amd64.zip in latest OpenList release' }
+          if (-not $olAsset) { throw 'Failed to locate openlist-windows-amd64.zip in OpenList release' }
+
+          $expectedSha = ''
+          if ($olAsset.digest -and $olAsset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+            $expectedSha = $Matches[1].ToLowerInvariant()
+          }
+          $checksumAsset = $olRel.assets | Where-Object { $_.name -match '(?i)(checksums|sha256).*\.txt$' } | Select-Object -First 1
+          $checksumUrl = if ($checksumAsset) { $checksumAsset.browser_download_url } else { '' }
 
           "version=$ver" >> $env:GITHUB_OUTPUT
           "rclone_version=$rcloneVer" >> $env:GITHUB_OUTPUT
           "openlist_version=$($olRel.tag_name)" >> $env:GITHUB_OUTPUT
           "openlist_url=$($olAsset.browser_download_url)" >> $env:GITHUB_OUTPUT
+          "openlist_sha256=$expectedSha" >> $env:GITHUB_OUTPUT
+          "openlist_checksum_url=$checksumUrl" >> $env:GITHUB_OUTPUT
       - name: Run go vet & tests
         run: |
           go vet ./...
@@ -74,10 +99,12 @@ jobs:
           cache: true
       - name: Generate Windows resource (.syso)
         run: go run scripts/gen-rsrc.go -out cmd/rclone-relay/rsrc_windows_amd64.syso
-      - name: Download clean official OpenList binary
+      - name: Download & verify clean official OpenList binary
         shell: pwsh
         env:
           OPENLIST_URL: ${{ needs.verify.outputs.openlist_url }}
+          OPENLIST_SHA256: ${{ needs.verify.outputs.openlist_sha256 }}
+          OPENLIST_CHECKSUM_URL: ${{ needs.verify.outputs.openlist_checksum_url }}
           GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory -Force -Path _openlist_dl, _openlist_ext | Out-Null
@@ -85,9 +112,31 @@ jobs:
             'User-Agent'    = 'rclone-relay-release-workflow'
             'Authorization' = "Bearer $env:GH_TOKEN"
           }
-          Invoke-WebRequest -Uri $env:OPENLIST_URL -OutFile '_openlist_dl\openlist.zip' -Headers $headers -UseBasicParsing
+          $zipPath = '_openlist_dl\openlist.zip'
+          Invoke-WebRequest -Uri $env:OPENLIST_URL -OutFile $zipPath -Headers $headers -UseBasicParsing
+          $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expectedSha = $env:OPENLIST_SHA256
+          if (-not $expectedSha -and $env:OPENLIST_CHECKSUM_URL) {
+            $csResp = Invoke-WebRequest -Uri $env:OPENLIST_CHECKSUM_URL -Headers $headers -UseBasicParsing
+            $csText = if ($csResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($csResp.Content) } else { [string]$csResp.Content }
+            $assetName = [IO.Path]::GetFileName(($env:OPENLIST_URL -split '\?')[0])
+            foreach ($line in ($csText -split "`r?`n")) {
+              if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$' -and $Matches[2] -eq $assetName) {
+                $expectedSha = $Matches[1].ToLowerInvariant()
+                break
+              }
+            }
+          }
+          if ($expectedSha) {
+            if ($actualSha -ne $expectedSha) {
+              throw "OpenList SHA-256 verification failed! expected=$expectedSha actual=$actualSha"
+            }
+            Write-Host "Verified OpenList archive SHA-256: $actualSha"
+          } else {
+            Write-Warning "No published SHA-256 digest found for OpenList asset; computed SHA-256: $actualSha"
+          }
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          [IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path '_openlist_dl\openlist.zip').Path, (Resolve-Path '_openlist_ext').Path)
+          [IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path $zipPath).Path, (Resolve-Path '_openlist_ext').Path)
           $exe = Get-ChildItem -Path '_openlist_ext' -Recurse -File -Filter 'openlist.exe' | Select-Object -First 1
           if (-not $exe) { throw 'openlist.exe not found inside official archive' }
           Copy-Item $exe.FullName '_openlist_dl\openlist.exe' -Force

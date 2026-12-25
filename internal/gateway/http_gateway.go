@@ -147,6 +147,10 @@ func (p *HTTPProvider) Start(ctx context.Context) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("启动网关失败: %w", err)
 	}
+	// Reap exited child process asynchronously to avoid zombie processes / handle leaks.
+	go func() {
+		_ = cmd.Wait()
+	}()
 
 	deadline := time.Now().Add(time.Duration(p.cfg.StartupTimeoutSec) * time.Second)
 	ticker := time.NewTicker(400 * time.Millisecond)

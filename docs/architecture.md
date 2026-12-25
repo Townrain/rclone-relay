@@ -63,7 +63,7 @@ type Provider interface {
 - 分片采用自描述命名 `<base>.part001of015<ext>`（还原端同时向后兼容旧格式 `<base>.part001<ext>`），在无云端清单文件的前提下也能可靠识别尾部缺片与中途变更分片大小导致的方案冲突。
 - 上传阶段边传边单遍双算整文件 MD5 与 SHA-256（利用状态快照确保重试不重复喂字节、零二次读盘），并在每片校验通过后原子更新本地渐进回执（`logs/receipts/<文件名>.receipt.json`），全部完成后写入约 2 KB 的远端明文清单 `<文件名>.relay.json`（支持跨机续传与自动 SHA-256 校验）。
 - 校验支持 4 档：`full`（远端 MD5 或流式全量回读 SHA-256）、`sample`（单对象直接 `StatRemote` 绕过目录缓存 + 首尾与随机 2 处 1 MiB Range 抽检）、`quick`（单对象 `StatRemote` 大小校验）、`none`。
-- 可选系统码 Reed-Solomon 纠删冗余（`parity_shards = 1..32`）：原始 `K` 个数据分片 100% 保持原样（零格式锁定），`parityShardReaderAt` 以 256 KiB 条带实时流式算出 `P` 个校验片（`< 1 MiB` 内存、零临时盘）；还原时如遇任意 `<= P` 片缺失或静默损坏，自动切换至 `restoreWithErasureHeal` 通过 `os.File.WriteAt` 单遍流式无损重建，同时按清单校验每个参与重建的分片 SHA-256，剔除损坏分片并尝试其他组合。
+- 可选系统码 Reed-Solomon 纠删冗余（`parity_shards = 1..32`）：原始 `K` 个数据分片 100% 保持原样（零格式锁定），`parityShardReaderAt` 以自适应条带缓存（最大 4 MiB、总缓冲预算 `<= 16 MiB`、零临时盘）实时流式算出 `P` 个校验片，大幅减少大文件机械盘寻道；还原时如遇任意 `<= P` 片缺失或静默损坏，自动切换至 `restoreWithErasureHeal` 复用本地已校验分片并以有界并发（受 `transfers` 上限约束）通过 `os.File.WriteAt` 流式无损重建，同时按清单校验每个远端分片 SHA-256，剔除损坏分片并尝试其他组合。
 
 ### 3.3 内置 rclone 引擎与纯内存密钥模型（`internal/rclone/`）
 

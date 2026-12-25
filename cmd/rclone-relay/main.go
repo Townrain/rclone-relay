@@ -23,7 +23,7 @@ import (
 	"rclone-relay/internal/rclone"
 )
 
-var Version = "0.3.0-dev"
+var Version = "0.3.1-dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -554,6 +554,12 @@ func cmdList(args []string) error {
 		status := "完整"
 		if len(g.MixedTotals) > 0 {
 			status = fmt.Sprintf("分片方案冲突:%v", g.MixedTotals)
+		} else if len(g.ParityMixedTotals) > 0 || len(g.ParityDupParts) > 0 {
+			prefix := "纠删片方案冲突"
+			if g.Complete {
+				prefix = "数据片完整（纠删片冲突）"
+			}
+			status = fmt.Sprintf("%s(totals:%v dup:%v)", prefix, g.ParityMixedTotals, g.ParityDupParts)
 		} else if !g.Complete && g.HealPossible {
 			status = fmt.Sprintf("可 RS 自愈（缺片:%v，含 %d 校验片）", g.MissingParts, g.ParityCount)
 		} else if !g.Complete {
@@ -612,7 +618,9 @@ func cmdDoctor(args []string) error {
 		return err
 	}
 	if cfg := config.DiscoverRcloneConfig(prof.Rclone.ConfigPath, baseDir); cfg != "" {
-		_, _ = ensureCLIConfigUnlocked(cfg)
+		if _, err := ensureCLIConfigUnlocked(cfg); err != nil {
+			return fmt.Errorf("解锁 rclone.conf 失败: %w", err)
+		}
 	}
 	gw, err := gateway.New(prof.Gateway, baseDir)
 	if err != nil {

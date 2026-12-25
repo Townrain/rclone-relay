@@ -24,7 +24,7 @@ import (
 
 const appManifestXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.3.0.0" processorArchitecture="amd64" name="RcloneRelay.Desktop" type="win32"/>
+  <assemblyIdentity version="0.3.1.0" processorArchitecture="amd64" name="RcloneRelay.Desktop" type="win32"/>
   <description>Rclone Relay Native Desktop Utility</description>
   <dependency>
     <dependentAssembly>

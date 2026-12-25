@@ -127,7 +127,7 @@ func (a *App) createControls() {
 
 	a.lblRemote = a.addLabel("目标远端", 0, false)
 	a.hlpRemote = a.addHelpBadge(idHelpRemote, 0, "目标远端（自动解析 rclone.conf）",
-		"自动读取 rclone.conf 中的所有远端并解析包装链（例如 mychunk -> mycrypt -> mywebdav）。\r\n指向 crypt / chunker 远端时，原始文件会在本机端到端加密后再上传云端，避免明文裸奔。")
+		"自动读取 rclone.conf 中的所有远端并解析包装链（推荐 mycrypt -> mywebdav，亦兼容已有 chunker 远端）。\r\n指向 crypt 远端时，原始文件会在本机端到端加密后再上传云端，避免明文裸奔。")
 	a.cmbRemote = a.addCombo(idCmbRemote, 0)
 	a.lblRemotePath = a.addLabel("远端目录路径", 0, false)
 	a.hlpRemotePath = a.addHelpBadge(idHelpRemotePath, 0, "远端目录路径（禁止根目录）",
@@ -180,7 +180,7 @@ func (a *App) createControls() {
 
 	a.chkResume = a.addCheck(idChkResume, "启用片级断点续传", 0, false, false)
 	a.hlpResume = a.addHelpBadge(idHelpResume, 0, "片级断点续传说明",
-		"上传中断后重跑同一分片方案时，自动检查云端已有分片：\r\n· 完整校验模式下核对大小 + 远端 MD5（若远端不提供 MD5，则核对本地逐片已校验回执，无回执时自动流式回读验哈希），不一致则自动重传。\r\n· 若检测到云端残留不同总片数的旧方案分片，会主动拦截防止混拼。")
+		"上传中断后重跑同一分片方案时，自动检查云端已有分片：\r\n· 完整/抽检模式下实时核验远端哈希或首尾+随机 Range 抽检（绝不盲信未校验回执），损坏或大小不符自动重传。\r\n· 配合远端 .relay.json 清单支持跨机续传；检测到云端残留不同总片数或不同纠删方案的旧片时会主动拦截防混拼。")
 	a.chkDeleteLocal = a.addCheck(idChkDeleteLocal, "校验通过后删除本地源文件", 0, false, false)
 	a.hlpDeleteLocal = a.addHelpBadge(idHelpDeleteLocal, 0, "安全删源闸门说明",
 		"默认关闭。勾选后仅在全部上传且校验 100% 通过后才执行单文件删除，并强制经过安全闸门检查：\r\n拒绝删除系统盘/根目录、符号链接或挂载点（ReparsePoint）、目录以及本程序目录。校验失败绝不删源。")
@@ -557,10 +557,10 @@ func (a *App) collectProfileFromUI() config.Profile {
 		p.Transfer.HardMaxSlice = "0"
 	}
 	p.Transfer.VerifyMode = verify
-	p.Transfer.ParityShards = parseIntOr(getWindowText(a.editParity), 0, 0, 32)
+	p.Transfer.ParityShards = parseIntRaw(getWindowText(a.editParity), 0)
 	p.Transfer.Resume = checkGet(a.chkResume)
 	p.Transfer.DeleteLocal = checkGet(a.chkDeleteLocal)
-	p.Transfer.Transfers = parseIntOr(getWindowText(a.editTransfers), 3, 1, 32)
+	p.Transfer.Transfers = parseIntRaw(getWindowText(a.editTransfers), 3)
 	p.Transfer.Retries = parseIntOr(getWindowText(a.editCfgRetries), 10, 0, 100)
 	p.Transfer.LowLevelRetries = parseIntOr(getWindowText(a.editCfgLowRetries), 20, 0, 200)
 	p.Transfer.TimeoutSec = parseIntOr(getWindowText(a.editCfgTimeout), 600, 30, 86400)
@@ -631,6 +631,12 @@ func (a *App) updatePlanPreview() {
 		return
 	}
 	p := a.collectProfileFromUI()
+	if err := a.validateNumericInputs(); err != nil {
+		a.accentLbls[a.lblPlanPreview] = a.res.pal.Danger
+		setWindowText(a.lblPlanPreview, "参数有误: "+err.Error())
+		_, _, _ = procInvalidateRect.Call(a.lblPlanPreview, 0, 1)
+		return
+	}
 	pl, err := engine.BuildSlicePlan(src, fi.Size(), p.Transfer)
 	if err != nil {
 		a.accentLbls[a.lblPlanPreview] = a.res.pal.Danger

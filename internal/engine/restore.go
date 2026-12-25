@@ -32,24 +32,26 @@ type RemoteSlice struct {
 }
 
 type SliceGroup struct {
-	BaseName       string        `json:"base_name"`
-	Ext            string        `json:"ext"`
-	SuggestedName  string        `json:"suggested_name"`
-	Count          int           `json:"count"`
-	ExpectedCount  int           `json:"expected_count,omitempty"`
-	MaxNumber      int           `json:"max_number"`
-	TotalBytes     int64         `json:"total_bytes"`
-	Complete       bool          `json:"complete"`
-	LegacyFormat   bool          `json:"legacy_format,omitempty"`
-	HasManifest    bool          `json:"has_manifest,omitempty"`
-	ParityCount    int           `json:"parity_count,omitempty"`
-	ExpectedParity int           `json:"expected_parity,omitempty"`
-	HealPossible   bool          `json:"heal_possible,omitempty"`
-	MissingParts   []int         `json:"missing_parts"`
-	DupParts       []int         `json:"dup_parts"`
-	MixedTotals    []int         `json:"mixed_totals,omitempty"`
-	Parts          []RemoteSlice `json:"parts"`
-	ParityParts    []RemoteSlice `json:"parity_parts,omitempty"`
+	BaseName          string        `json:"base_name"`
+	Ext               string        `json:"ext"`
+	SuggestedName     string        `json:"suggested_name"`
+	Count             int           `json:"count"`
+	ExpectedCount     int           `json:"expected_count,omitempty"`
+	MaxNumber         int           `json:"max_number"`
+	TotalBytes        int64         `json:"total_bytes"`
+	Complete          bool          `json:"complete"`
+	LegacyFormat      bool          `json:"legacy_format,omitempty"`
+	HasManifest       bool          `json:"has_manifest,omitempty"`
+	ParityCount       int           `json:"parity_count,omitempty"`
+	ExpectedParity    int           `json:"expected_parity,omitempty"`
+	HealPossible      bool          `json:"heal_possible,omitempty"`
+	MissingParts      []int         `json:"missing_parts"`
+	DupParts          []int         `json:"dup_parts"`
+	MixedTotals       []int         `json:"mixed_totals,omitempty"`
+	ParityMixedTotals []int         `json:"parity_mixed_totals,omitempty"`
+	ParityDupParts    []int         `json:"parity_dup_parts,omitempty"`
+	Parts             []RemoteSlice `json:"parts"`
+	ParityParts       []RemoteSlice `json:"parity_parts,omitempty"`
 }
 
 type RestoreRequest struct {
@@ -164,7 +166,6 @@ func ListSliceGroups(ctx context.Context, client *rclone.Client, remoteDir strin
 
 	names := make([]string, 0, len(byName))
 	for k, a := range byName {
-		// Only list groups that have at least one data slice or parity slice
 		if len(a.parts) > 0 || len(a.parityParts) > 0 {
 			names = append(names, k)
 		}
@@ -200,6 +201,30 @@ func ListSliceGroups(ctx context.Context, client *rclone.Client, remoteDir strin
 			totalBytes += p.Bytes
 		}
 
+		// Deduplicate and check consistency of RS parity shards
+		paritySeen := map[int]int{}
+		parityTotalsSet := map[int]bool{}
+		for _, p := range a.parityParts {
+			paritySeen[p.Number]++
+			if p.DeclaredTotal > 0 {
+				parityTotalsSet[p.DeclaredTotal] = true
+			}
+		}
+		var parityMixedTotals []int
+		if len(parityTotalsSet) > 1 {
+			for t := range parityTotalsSet {
+				parityMixedTotals = append(parityMixedTotals, t)
+			}
+			sort.Ints(parityMixedTotals)
+		}
+		var parityDups []int
+		for num, cnt := range paritySeen {
+			if cnt > 1 {
+				parityDups = append(parityDups, num)
+			}
+		}
+		sort.Ints(parityDups)
+
 		var declaredTotal int
 		var mixedTotals []int
 		legacyFormat := false
@@ -216,6 +241,18 @@ func ListSliceGroups(ctx context.Context, client *rclone.Client, remoteDir strin
 			for _, t := range mixedTotals {
 				if t > declaredTotal {
 					declaredTotal = t
+				}
+			}
+		}
+
+		// Edge case: all K data slices were lost, leaving only parity shards + .relay.json manifest.
+		// Peek the tiny ~2 KB manifest so ListSliceGroups reports accurate ExpectedCount & HealPossible!
+		if len(a.parts) == 0 && len(a.parityParts) > 0 && a.hasManifest {
+			if m, mErr := loadRemoteManifest(ctx, client, remoteDir, suggested); mErr == nil {
+				declaredTotal = m.DataShards
+				totalBytes = m.TotalBytes
+				if m.ParityShards > 0 {
+					a.expectedParity = m.ParityShards
 				}
 			}
 		}
@@ -241,33 +278,38 @@ func ListSliceGroups(ctx context.Context, client *rclone.Client, remoteDir strin
 			(declaredTotal == 0 || maxNum == declaredTotal)
 
 		uniqueData := len(seen)
+		uniqueParity := len(paritySeen)
 		healPossible := !complete &&
 			a.hasManifest &&
-			len(a.parityParts) > 0 &&
+			uniqueParity > 0 &&
 			len(mixedTotals) == 0 &&
 			len(dups) == 0 &&
+			len(parityMixedTotals) == 0 &&
+			len(parityDups) == 0 &&
 			declaredTotal > 0 &&
-			uniqueData+len(a.parityParts) >= declaredTotal
+			uniqueData+uniqueParity >= declaredTotal
 
 		groups = append(groups, SliceGroup{
-			BaseName:       a.base,
-			Ext:            a.ext,
-			SuggestedName:  suggested,
-			Count:          len(a.parts),
-			ExpectedCount:  declaredTotal,
-			MaxNumber:      maxNum,
-			TotalBytes:     totalBytes,
-			Complete:       complete,
-			LegacyFormat:   legacyFormat,
-			HasManifest:    a.hasManifest,
-			ParityCount:    len(a.parityParts),
-			ExpectedParity: a.expectedParity,
-			HealPossible:   healPossible,
-			MissingParts:   missing,
-			DupParts:       dups,
-			MixedTotals:    mixedTotals,
-			Parts:          a.parts,
-			ParityParts:    a.parityParts,
+			BaseName:          a.base,
+			Ext:               a.ext,
+			SuggestedName:     suggested,
+			Count:             len(a.parts),
+			ExpectedCount:     declaredTotal,
+			MaxNumber:         maxNum,
+			TotalBytes:        totalBytes,
+			Complete:          complete,
+			LegacyFormat:      legacyFormat,
+			HasManifest:       a.hasManifest,
+			ParityCount:       uniqueParity,
+			ExpectedParity:    a.expectedParity,
+			HealPossible:      healPossible,
+			MissingParts:      missing,
+			DupParts:          dups,
+			MixedTotals:       mixedTotals,
+			ParityMixedTotals: parityMixedTotals,
+			ParityDupParts:    parityDups,
+			Parts:             a.parts,
+			ParityParts:       a.parityParts,
 		})
 	}
 	return groups, nil
@@ -369,13 +411,17 @@ func Restore(ctx context.Context, client *rclone.Client, req RestoreRequest, onP
 		return fail(0, fmt.Errorf("远端目录存在多个文件的分片，请指定文件名（候选: %s）", strings.Join(names, ", ")))
 	}
 
-	// Load optional remote .relay.json manifest (provides per-shard SHA-256 & RS self-heal metadata).
+	// Load and strictly validate optional remote .relay.json manifest (per-shard SHA-256 & RS metadata).
 	var manifest *RemoteManifest
 	if chosen.HasManifest {
 		if m, mErr := loadRemoteManifest(ctx, client, remoteClean, chosen.SuggestedName); mErr == nil {
-			manifest = m
-			logs.Add("已加载远端校验清单 %s（数据片 %d，纠删片 %d，SHA-256: %s…）",
-				manifestFileName(chosen.SuggestedName), m.DataShards, m.ParityShards, shortHash(m.FileSHA256))
+			if chosen.ExpectedCount > 0 && m.DataShards != chosen.ExpectedCount {
+				logs.Add("警告：远端清单数据片数(%d)与目录分片声明(%d)不一致，已忽略清单", m.DataShards, chosen.ExpectedCount)
+			} else {
+				manifest = m
+				logs.Add("已加载远端校验清单 %s（数据片 %d，纠删片 %d，SHA-256: %s…）",
+					manifestFileName(chosen.SuggestedName), m.DataShards, m.ParityShards, shortHash(m.FileSHA256))
+			}
 		} else {
 			logs.Add("警告：读取远端校验清单失败，将按纯分片模式处理: %v", mErr)
 		}
@@ -422,7 +468,7 @@ func Restore(ctx context.Context, client *rclone.Client, req RestoreRequest, onP
 	if !chosen.Complete && canHeal {
 		finalTotalBytes = manifest.TotalBytes
 		finalPartCount = manifest.DataShards
-		hp, hParts, hErr := restoreWithErasureHeal(ctx, client, remoteClean, chosen, manifest, outFile, nil, req.StallSec, logs, emit)
+		hp, hParts, hErr := restoreWithErasureHeal(ctx, client, remoteClean, chosen, manifest, outFile, nil, nil, req.StallSec, logs, emit)
 		if hErr != nil {
 			return fail(finalTotalBytes, hErr)
 		}
@@ -440,6 +486,7 @@ func Restore(ctx context.Context, client *rclone.Client, req RestoreRequest, onP
 		buf := make([]byte, 1024*1024)
 		lastEmit := time.Now()
 		knownBad := map[int]bool{}
+		verifiedLocalData := map[int]bool{}
 		var fastPathErr error
 
 		for i, part := range chosen.Parts {
@@ -524,6 +571,10 @@ func Restore(ctx context.Context, client *rclone.Client, req RestoreRequest, onP
 						part.Name, shortHash(manifest.DataSlices[i].SHA256), shortHash(gotPartSHA))
 					break
 				}
+				if part.Name == manifest.DataSlices[i].Name && partWritten == manifest.DataSlices[i].Bytes {
+					// Record this already-verified slice so RS self-healing reuses it directly from outFile!
+					verifiedLocalData[i] = true
+				}
 			}
 			logs.Add("[%d/%d] %s 完成 (sha256=%s…)", idx, chosen.Count, part.Name, shortHash(gotPartSHA))
 		}
@@ -534,7 +585,7 @@ func Restore(ctx context.Context, client *rclone.Client, req RestoreRequest, onP
 				logs.Add("常规拉取发现损坏/断流（%v），自动切换至 Reed-Solomon 纠删自愈…", fastPathErr)
 				finalTotalBytes = manifest.TotalBytes
 				finalPartCount = manifest.DataShards
-				hp, hParts, hErr := restoreWithErasureHeal(ctx, client, remoteClean, chosen, manifest, outFile, knownBad, req.StallSec, logs, emit)
+				hp, hParts, hErr := restoreWithErasureHeal(ctx, client, remoteClean, chosen, manifest, outFile, knownBad, verifiedLocalData, req.StallSec, logs, emit)
 				if hErr != nil {
 					return fail(finalTotalBytes, fmt.Errorf("%v；且纠删自愈失败: %w", fastPathErr, hErr))
 				}

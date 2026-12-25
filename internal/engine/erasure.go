@@ -13,6 +13,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,9 +23,30 @@ import (
 )
 
 const (
-	rsStripeSize    = 256 * 1024 // 256 KiB stripe -> < 1 MiB RAM for encoding even 125+ data slices
+	rsMinStripeSize = 256 * 1024       // 256 KiB floor
+	rsMaxStripeSize = 4 * 1024 * 1024  // 4 MiB ceiling (64x fewer HDD seeks than 64 KiB crypt reads)
+	rsRAMBudget     = 16 * 1024 * 1024 // <= 16 MiB reusable stripe buffer budget
+	rsAlignUnit     = 64 * 1024        // align to rclone crypt 64 KiB block boundary
 	manifestMaxSize = 4 * 1024 * 1024
 )
+
+func chooseRSStripeSize(numBuffers int) int {
+	if numBuffers <= 0 {
+		numBuffers = 1
+	}
+	sz := rsRAMBudget / numBuffers
+	if sz > rsMaxStripeSize {
+		sz = rsMaxStripeSize
+	}
+	if sz < rsMinStripeSize {
+		sz = rsMinStripeSize
+	}
+	sz = (sz / rsAlignUnit) * rsAlignUnit
+	if sz < rsMinStripeSize {
+		sz = rsMinStripeSize
+	}
+	return sz
+}
 
 // parityFileRe matches systematic RS parity slices: <FileName>.parity001of002.rs
 var parityFileRe = regexp.MustCompile(`^(.+?)\.parity(\d+)of(\d+)\.rs$`)
@@ -41,6 +63,7 @@ type RemoteManifest struct {
 	ShardSize    int64           `json:"shard_size"`
 	DataShards   int             `json:"data_shards"`
 	ParityShards int             `json:"parity_shards"`
+	VerifyMode   string          `json:"verify_mode,omitempty"`
 	FileMD5      string          `json:"file_md5,omitempty"`
 	FileSHA256   string          `json:"file_sha256,omitempty"`
 	CreatedAt    string          `json:"created_at"`
@@ -49,15 +72,62 @@ type RemoteManifest struct {
 }
 
 type ManifestShard struct {
-	Index  int    `json:"index"`
-	Name   string `json:"name"`
-	Bytes  int64  `json:"bytes"`
-	MD5    string `json:"md5,omitempty"`
-	SHA256 string `json:"sha256,omitempty"`
+	Index    int    `json:"index"`
+	Name     string `json:"name"`
+	Bytes    int64  `json:"bytes"`
+	MD5      string `json:"md5,omitempty"`
+	SHA256   string `json:"sha256,omitempty"`
+	Verified bool   `json:"verified,omitempty"`
 }
 
 func manifestFileName(fileName string) string {
 	return fileName + ".relay.json"
+}
+
+func validateRemoteManifest(m *RemoteManifest, expectedFileName string) error {
+	if m == nil {
+		return errors.New("远端校验清单为空")
+	}
+	if m.DataShards <= 0 || m.ParityShards < 0 || m.DataShards+m.ParityShards > 256 {
+		return fmt.Errorf("远端校验清单分片数无效 (data=%d, parity=%d)", m.DataShards, m.ParityShards)
+	}
+	if m.ShardSize <= 0 || m.TotalBytes <= 0 {
+		return fmt.Errorf("远端校验清单大小字段无效 (total=%d, shard=%d)", m.TotalBytes, m.ShardSize)
+	}
+	if expectedFileName != "" && m.FileName != "" && m.FileName != expectedFileName {
+		return fmt.Errorf("远端校验清单文件名不匹配 (清单=%s, 期望=%s)", m.FileName, expectedFileName)
+	}
+	if len(m.DataSlices) != m.DataShards {
+		return fmt.Errorf("远端校验清单数据片条目数不符 (%d != %d)", len(m.DataSlices), m.DataShards)
+	}
+	if m.ParityShards > 0 && len(m.ParitySlices) != m.ParityShards {
+		return fmt.Errorf("远端校验清单纠删片条目数不符 (%d != %d)", len(m.ParitySlices), m.ParityShards)
+	}
+	var sum int64
+	for i, ds := range m.DataSlices {
+		if strings.TrimSpace(ds.Name) == "" {
+			return fmt.Errorf("远端校验清单第 %d 个数据片名称为空", i+1)
+		}
+		if ds.Bytes < 0 || ds.Bytes > m.ShardSize {
+			return fmt.Errorf("远端校验清单数据片 %s 大小越界 (%d / shard=%d)", ds.Name, ds.Bytes, m.ShardSize)
+		}
+		if i < m.DataShards-1 && ds.Bytes != m.ShardSize {
+			return fmt.Errorf("远端校验清单非末尾数据片 %s 大小与分片规格不符 (%d != %d)", ds.Name, ds.Bytes, m.ShardSize)
+		}
+		sum += ds.Bytes
+	}
+	if sum != m.TotalBytes {
+		return fmt.Errorf("远端校验清单各分片大小之和与总大小不符 (%d != %d)", sum, m.TotalBytes)
+	}
+	for p, ps := range m.ParitySlices {
+		if strings.TrimSpace(ps.Name) == "" {
+			return fmt.Errorf("远端校验清单第 %d 个纠删片名称为空", p+1)
+		}
+		if ps.Bytes != m.ShardSize {
+			return fmt.Errorf("远端校验清单纠删片 %s 大小不符 (%d != %d)", ps.Name, ps.Bytes, m.ShardSize)
+		}
+	}
+	return nil
 }
 
 func loadRemoteManifest(ctx context.Context, client *rclone.Client, remoteDir, fileName string) (*RemoteManifest, error) {
@@ -70,8 +140,8 @@ func loadRemoteManifest(ctx context.Context, client *rclone.Client, remoteDir, f
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, fmt.Errorf("解析远端校验清单失败 (%s): %w", manifestFileName(fileName), err)
 	}
-	if m.DataShards <= 0 || m.ShardSize <= 0 || len(m.DataSlices) != m.DataShards {
-		return nil, fmt.Errorf("远端校验清单字段不完整 (%s)", manifestFileName(fileName))
+	if err := validateRemoteManifest(&m, fileName); err != nil {
+		return nil, fmt.Errorf("%s 校验失败: %w", manifestFileName(fileName), err)
 	}
 	return &m, nil
 }
@@ -86,15 +156,23 @@ func saveRemoteManifest(ctx context.Context, client *rclone.Client, remoteDir st
 }
 
 // parityShardReaderAt computes arbitrary byte ranges of a single systematic Reed-Solomon parity shard
-// on the fly directly from the local source file using only (P+1)*256KiB RAM and zero temporary disk.
-// Implementing io.ReaderAt allows both streaming upload AND instant Range sampling verification!
+// on the fly directly from the local source file using reusable cached stripes (<= 16 MiB RAM, zero temp disk).
+// The large stripe cache amortizes HDD seeks by 64x when rclone/crypt reads in 32-64 KiB chunks, while
+// random Range-sampling reads compute only the exact requested window.
 type parityShardReaderAt struct {
-	file      *os.File
-	parts     []SlicePart
-	enc       reedsolomon.Encoder
-	parityCnt int
-	parityIdx int   // 0-based parity shard index
-	shardSize int64 // logical shard length (parts[0].Length)
+	mu          sync.Mutex
+	file        *os.File
+	parts       []SlicePart
+	enc         reedsolomon.Encoder
+	parityCnt   int
+	parityIdx   int   // 0-based parity shard index
+	shardSize   int64 // logical shard length (parts[0].Length)
+	stripeSize  int
+	dataBuf     []byte
+	parityBufs  [][]byte
+	parityViews [][]byte
+	cachedStart int64
+	cachedEnd   int64 // exclusive; cachedEnd <= cachedStart means empty
 }
 
 func newParityShardReaderAt(file *os.File, plan SlicePlan, parityIdx int) (*parityShardReaderAt, error) {
@@ -105,13 +183,22 @@ func newParityShardReaderAt(file *os.File, plan SlicePlan, parityIdx int) (*pari
 	if err != nil {
 		return nil, fmt.Errorf("初始化 Reed-Solomon 编码器失败: %w", err)
 	}
+	stripeSize := chooseRSStripeSize(plan.ParityShards + 1)
+	parityBufs := make([][]byte, plan.ParityShards)
+	for i := range parityBufs {
+		parityBufs[i] = make([]byte, stripeSize)
+	}
 	return &parityShardReaderAt{
-		file:      file,
-		parts:     plan.Parts,
-		enc:       enc,
-		parityCnt: plan.ParityShards,
-		parityIdx: parityIdx,
-		shardSize: plan.Parts[0].Length,
+		file:        file,
+		parts:       plan.Parts,
+		enc:         enc,
+		parityCnt:   plan.ParityShards,
+		parityIdx:   parityIdx,
+		shardSize:   plan.Parts[0].Length,
+		stripeSize:  stripeSize,
+		dataBuf:     make([]byte, stripeSize),
+		parityBufs:  parityBufs,
+		parityViews: make([][]byte, plan.ParityShards),
 	}, nil
 }
 
@@ -122,6 +209,9 @@ func (p *parityShardReaderAt) ReadAt(dst []byte, off int64) (int, error) {
 	if off >= p.shardSize {
 		return 0, io.EOF
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	want := len(dst)
 	if int64(want) > p.shardSize-off {
 		want = int(p.shardSize - off)
@@ -129,42 +219,69 @@ func (p *parityShardReaderAt) ReadAt(dst []byte, off int64) (int, error) {
 
 	written := 0
 	for written < want {
-		chunk := want - written
-		if chunk > rsStripeSize {
-			chunk = rsStripeSize
-		}
 		curOff := off + int64(written)
 
-		dataBuf := make([]byte, chunk)
-		parity := make([][]byte, p.parityCnt)
-		for i := range parity {
-			parity[i] = make([]byte, chunk)
+		// Serve directly from cached stripe on sequential 32-64 KiB reads (zero disk I/O, zero GC)
+		if curOff >= p.cachedStart && curOff < p.cachedEnd {
+			rel := int(curOff - p.cachedStart)
+			avail := int(p.cachedEnd - curOff)
+			n := minInt(want-written, avail)
+			copy(dst[written:written+n], p.parityBufs[p.parityIdx][rel:rel+n])
+			written += n
+			continue
 		}
 
+		// Sequential streaming reads fill the full stripeSize (up to 4 MiB) to amortize HDD seeks;
+		// random Range-sampling jumps compute only the exact requested window.
+		sequential := curOff == 0 || curOff == p.cachedEnd || (want-written) >= p.stripeSize
+		chunk := want - written
+		if sequential || chunk > p.stripeSize {
+			chunk = p.stripeSize
+		}
+		if int64(chunk) > p.shardSize-curOff {
+			chunk = int(p.shardSize - curOff)
+		}
+
+		for j := 0; j < p.parityCnt; j++ {
+			v := p.parityBufs[j][:chunk]
+			clear(v)
+			p.parityViews[j] = v
+		}
+		db := p.dataBuf[:chunk]
+
 		for idx, part := range p.parts {
-			for i := range dataBuf {
-				dataBuf[i] = 0
+			if curOff >= part.Length {
+				// Zero-padded tail contributes 0 in GF(2^8), so EncodeIdx is a mathematical no-op.
+				continue
 			}
-			if curOff < part.Length {
-				avail := part.Length - curOff
-				if avail > int64(chunk) {
-					avail = int64(chunk)
-				}
-				n, rErr := p.file.ReadAt(dataBuf[:avail], part.Offset+curOff)
-				if rErr != nil && rErr != io.EOF {
-					return written, rErr
-				}
-				if int64(n) != avail {
-					return written, io.ErrUnexpectedEOF
-				}
+			avail := part.Length - curOff
+			if avail > int64(chunk) {
+				avail = int64(chunk)
 			}
-			if err := p.enc.EncodeIdx(dataBuf, idx, parity); err != nil {
+			n, rErr := p.file.ReadAt(db[:avail], part.Offset+curOff)
+			if rErr != nil && rErr != io.EOF {
+				p.cachedEnd = 0
+				return written, rErr
+			}
+			if int64(n) != avail {
+				p.cachedEnd = 0
+				return written, io.ErrUnexpectedEOF
+			}
+			if avail < int64(chunk) {
+				clear(db[avail:])
+			}
+			if err := p.enc.EncodeIdx(db, idx, p.parityViews); err != nil {
+				p.cachedEnd = 0
 				return written, err
 			}
 		}
 
-		copy(dst[written:written+chunk], parity[p.parityIdx])
-		written += chunk
+		p.cachedStart = curOff
+		p.cachedEnd = curOff + int64(chunk)
+
+		n := minInt(want-written, chunk)
+		copy(dst[written:written+n], p.parityViews[p.parityIdx][:n])
+		written += n
 	}
 
 	if written < len(dst) {
@@ -252,9 +369,12 @@ func streamUploadParityShard(
 }
 
 // restoreWithErasureHeal reconstructs a file when 1..P data slices are missing or corrupted
-// using systematic Reed-Solomon streaming stripes + os.File.WriteAt (zero extra temp disk, single download pass).
-// If any chosen candidate shard turns out to be corrupted mid-stream (SHA-256 mismatch against manifest),
-// it automatically blacklists that shard and retries with another surviving parity combination!
+// using systematic Reed-Solomon streaming stripes + os.File.WriteAt (zero extra temp disk).
+//   - Reuses any data slices in verifiedLocalData already written & SHA-256 verified in outFile (saves download quota!)
+//   - Uses bounded concurrency (<= min(8, client.Transfers)) via striped Range reads when remote shards > maxConc,
+//     preventing rate-limit/429 cascades on consumer WebDAV gateways, with clean streaming fallback if Range is unsupported.
+//   - Reuses stripe buffers across the whole file (zero per-stripe GC churn).
+//   - Verifies every remote shard's SHA-256 against manifest and switches to surviving parity combinations on corruption.
 func restoreWithErasureHeal(
 	ctx context.Context,
 	client *rclone.Client,
@@ -262,7 +382,8 @@ func restoreWithErasureHeal(
 	chosen *SliceGroup,
 	manifest *RemoteManifest,
 	outFile *os.File,
-	knownBad map[int]bool, // shard index in [0 .. K+P-1]
+	knownBad map[int]bool,
+	verifiedLocalData map[int]bool,
 	stallSec int,
 	logs *LogRing,
 	emit func(ProgressSnapshot),
@@ -270,6 +391,10 @@ func restoreWithErasureHeal(
 	if manifest == nil || manifest.ParityShards <= 0 {
 		return HashPair{}, nil, errors.New("远端缺少校验清单（.relay.json）或未启用纠删冗余，无法自动自愈缺片")
 	}
+	if err := validateRemoteManifest(manifest, chosen.SuggestedName); err != nil {
+		return HashPair{}, nil, fmt.Errorf("远端校验清单无效，无法安全执行纠删自愈: %w", err)
+	}
+
 	K := manifest.DataShards
 	P := manifest.ParityShards
 	totalShards := K + P
@@ -280,39 +405,42 @@ func restoreWithErasureHeal(
 		return HashPair{}, nil, fmt.Errorf("初始化 Reed-Solomon 解码器失败: %w", err)
 	}
 
-	// Build remote lookup by shard index: [0..K-1] data slices, [K..K+P-1] parity slices.
 	type shardMeta struct {
-		GlobalIdx int
-		Name      string
-		Bytes     int64
-		ExpSHA256 string
-		Present   bool
+		GlobalIdx   int
+		Name        string
+		Bytes       int64
+		ExpSHA256   string
+		Present     bool
+		LocalIntact bool
 	}
 	meta := make([]shardMeta, totalShards)
-	presentData := map[int]RemoteSlice{}
+
+	// Match remote files strictly by exact Name (never by Number alone) so stale shards from
+	// another scheme cannot shadow valid manifest shards.
+	presentDataByName := map[string]RemoteSlice{}
 	for _, p := range chosen.Parts {
-		presentData[p.Number] = p
+		presentDataByName[p.Name] = p
 	}
-	presentParity := map[int]RemoteSlice{}
+	presentParityByName := map[string]RemoteSlice{}
 	for _, p := range chosen.ParityParts {
-		presentParity[p.Number] = p
+		presentParityByName[p.Name] = p
 	}
 
 	for i := 0; i < K; i++ {
 		ms := manifest.DataSlices[i]
 		m := shardMeta{GlobalIdx: i, Name: ms.Name, Bytes: ms.Bytes, ExpSHA256: ms.SHA256}
-		if rp, ok := presentData[i+1]; ok && rp.Bytes == ms.Bytes && rp.Name == ms.Name {
+		if verifiedLocalData != nil && verifiedLocalData[i] {
+			m.Present = true
+			m.LocalIntact = true
+		} else if rp, ok := presentDataByName[ms.Name]; ok && rp.Bytes == ms.Bytes {
 			m.Present = true
 		}
 		meta[i] = m
 	}
 	for p := 0; p < P; p++ {
-		if p >= len(manifest.ParitySlices) {
-			break
-		}
 		ms := manifest.ParitySlices[p]
 		m := shardMeta{GlobalIdx: K + p, Name: ms.Name, Bytes: ms.Bytes, ExpSHA256: ms.SHA256}
-		if rp, ok := presentParity[p+1]; ok && rp.Bytes == ms.Bytes && rp.Name == ms.Name {
+		if rp, ok := presentParityByName[ms.Name]; ok && rp.Bytes == ms.Bytes {
 			m.Present = true
 		}
 		meta[K+p] = m
@@ -321,18 +449,46 @@ func restoreWithErasureHeal(
 	if knownBad == nil {
 		knownBad = map[int]bool{}
 	}
+	hasLocalIntact := false
+	for i := 0; i < K; i++ {
+		if meta[i].LocalIntact {
+			hasLocalIntact = true
+			break
+		}
+	}
+
+	maxConc := minInt(8, maxInt(1, client.Transfers))
+	stripeSize := chooseRSStripeSize(totalShards)
+	pool := make([][]byte, totalShards)
+	for i := 0; i < totalShards; i++ {
+		pool[i] = make([]byte, stripeSize)
+	}
+	rangeDisabled := false
 
 	for attempt := 1; attempt <= P+2; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return HashPair{}, nil, err
 		}
 
-		// Pick K surviving shards (prefer intact data shards first, then parity shards).
+		// Pick K surviving shards: prefer already-verified local data slices first, then other intact data, then parity.
 		var selected []int
+		var remoteSelected []int
+		var localReused []int
 		var missingDataNums []int
+
 		for i := 0; i < K; i++ {
+			if meta[i].LocalIntact && !knownBad[i] {
+				selected = append(selected, i)
+				localReused = append(localReused, i+1)
+			}
+		}
+		for i := 0; i < K; i++ {
+			if meta[i].LocalIntact {
+				continue
+			}
 			if meta[i].Present && !knownBad[i] {
 				selected = append(selected, i)
+				remoteSelected = append(remoteSelected, i)
 			} else {
 				missingDataNums = append(missingDataNums, i+1)
 			}
@@ -340,22 +496,37 @@ func restoreWithErasureHeal(
 		for i := K; i < totalShards && len(selected) < K; i++ {
 			if meta[i].Present && !knownBad[i] {
 				selected = append(selected, i)
+				remoteSelected = append(remoteSelected, i)
 			}
 		}
 		if len(selected) < K {
 			return HashPair{}, nil, fmt.Errorf("可用完好分片不足以纠删自愈（需至少 %d 片，当前仅剩 %d 片完好分片）", K, len(selected))
 		}
 
-		logs.Add("启动 Reed-Solomon 纠删自愈（第 %d 次组合）：将重建数据片 %v（共读取 %d 个完好分片，零临时盘）",
-			attempt, missingDataNums, K)
-
-		if err := outFile.Truncate(0); err != nil {
-			return HashPair{}, nil, fmt.Errorf("重置输出文件失败: %w", err)
+		useBoundedRange := !rangeDisabled && len(remoteSelected) > maxConc
+		modeDesc := fmt.Sprintf("并发流 %d 条", len(remoteSelected))
+		if useBoundedRange {
+			modeDesc = fmt.Sprintf("有界并发 %d 路 Range 条带（避免触发网盘连接上限）", maxConc)
+		}
+		if len(localReused) > 0 {
+			logs.Add("启动 Reed-Solomon 纠删自愈（第 %d 次组合）：重建数据片 %v（复用本地已校验 %d 片 + 拉取云端 %d 片，%s）",
+				attempt, missingDataNums, len(localReused), len(remoteSelected), modeDesc)
+		} else {
+			logs.Add("启动 Reed-Solomon 纠删自愈（第 %d 次组合）：重建数据片 %v（拉取云端 %d 片，%s，零临时盘）",
+				attempt, missingDataNums, len(remoteSelected), modeDesc)
 		}
 
-		// Open K surviving remote streams
+		if !hasLocalIntact {
+			if err := outFile.Truncate(0); err != nil {
+				return HashPair{}, nil, fmt.Errorf("重置输出文件失败: %w", err)
+			}
+		}
+
 		streams := make([]io.ReadCloser, totalShards)
 		shardHashers := make([]hash.Hash, totalShards)
+		for _, idx := range remoteSelected {
+			shardHashers[idx] = sha256.New()
+		}
 		closeAll := func() {
 			for idx, rc := range streams {
 				if rc != nil {
@@ -365,62 +536,163 @@ func restoreWithErasureHeal(
 			}
 		}
 
-		openFailedIdx := -1
-		var openErr error
-		for _, idx := range selected {
-			rc, err := client.OpenRemote(ctx, strings.TrimRight(remoteDir, "/")+"/"+meta[idx].Name)
-			if err != nil {
-				openFailedIdx = idx
-				openErr = err
-				break
+		if !useBoundedRange {
+			openFailedIdx := -1
+			var openErr error
+			for _, idx := range remoteSelected {
+				if err := ctx.Err(); err != nil {
+					closeAll()
+					return HashPair{}, nil, err
+				}
+				rc, err := client.OpenRemote(ctx, strings.TrimRight(remoteDir, "/")+"/"+meta[idx].Name)
+				if err != nil {
+					openFailedIdx = idx
+					openErr = err
+					break
+				}
+				streams[idx] = rc
 			}
-			streams[idx] = rc
-			shardHashers[idx] = sha256.New()
-		}
-		if openFailedIdx >= 0 {
-			closeAll()
-			logs.Add("分片 %s 打开失败（%v），标记为不可用并尝试其他冗余组合", meta[openFailedIdx].Name, openErr)
-			knownBad[openFailedIdx] = true
-			continue
+			if openFailedIdx >= 0 {
+				closeAll()
+				if ctx.Err() != nil {
+					return HashPair{}, nil, ctx.Err()
+				}
+				logs.Add("分片 %s 打开失败（%v），标记为不可用并尝试其他冗余组合", meta[openFailedIdx].Name, openErr)
+				knownBad[openFailedIdx] = true
+				continue
+			}
 		}
 
-		// Stream stripes [0, shardSize) across all K open streams in lockstep
+		selectedSet := make([]bool, totalShards)
+		for _, idx := range selected {
+			selectedSet[idx] = true
+		}
+
 		tracker := NewSpeedTracker(manifest.TotalBytes, stallSec)
 		lastEmit := time.Now()
 		badDuringStream := -1
 		var streamErr error
+		fallbackToStream := false
 
-		for off := int64(0); off < shardSize; off += rsStripeSize {
+		for off := int64(0); off < shardSize; off += int64(stripeSize) {
 			if err := ctx.Err(); err != nil {
 				closeAll()
 				return HashPair{}, nil, err
 			}
-			chunk := int64(rsStripeSize)
+			chunk := int64(stripeSize)
 			if shardSize-off < chunk {
 				chunk = shardSize - off
 			}
 
 			shards := make([][]byte, totalShards)
-			for _, idx := range selected {
-				buf := make([]byte, chunk)
-				shardLen := meta[idx].Bytes
-				if off < shardLen {
-					toRead := chunk
-					if shardLen-off < toRead {
-						toRead = shardLen - off
-					}
-					if _, rErr := io.ReadFull(streams[idx], buf[:toRead]); rErr != nil {
-						badDuringStream = idx
-						streamErr = rErr
-						break
-					}
-					_, _ = shardHashers[idx].Write(buf[:toRead])
+			for i := 0; i < totalShards; i++ {
+				if !selectedSet[i] {
+					shards[i] = pool[i][:0] // reuse backing capacity inside ReconstructData
 				}
-				// Tail bytes beyond shardLen (last data shard) remain zero-padded in memory!
+			}
+
+			// 1) Read any locally reused intact data slices directly from outFile (zero network cost)
+			for _, idx := range selected {
+				if !meta[idx].LocalIntact {
+					continue
+				}
+				buf := pool[idx][:chunk]
+				shardLen := meta[idx].Bytes
+				var toRead int64
+				if off < shardLen {
+					toRead = minInt64(chunk, shardLen-off)
+					n, rErr := outFile.ReadAt(buf[:toRead], int64(idx)*shardSize+off)
+					if (rErr != nil && rErr != io.EOF) || int64(n) != toRead {
+						closeAll()
+						return HashPair{}, nil, fmt.Errorf("读取本地已缓存分片 %s 失败: %v", meta[idx].Name, rErr)
+					}
+				}
+				if toRead < chunk {
+					clear(buf[toRead:chunk])
+				}
 				shards[idx] = buf
 			}
-			if badDuringStream >= 0 {
-				break
+
+			// 2) Fetch remote shards (either bounded-concurrency Range stripes or <= maxConc streams)
+			if useBoundedRange {
+				var wg sync.WaitGroup
+				sem := make(chan struct{}, maxConc)
+				var errMu sync.Mutex
+				stripeCtx, cancelStripe := context.WithCancel(ctx)
+				for _, idx := range remoteSelected {
+					shardLen := meta[idx].Bytes
+					buf := pool[idx][:chunk]
+					if off >= shardLen {
+						clear(buf)
+						shards[idx] = buf
+						continue
+					}
+					toRead := minInt64(chunk, shardLen-off)
+					wg.Add(1)
+					go func(sIdx int, dstBuf []byte, want int64) {
+						defer wg.Done()
+						select {
+						case sem <- struct{}{}:
+							defer func() { <-sem }()
+						case <-stripeCtx.Done():
+							return
+						}
+						if stripeCtx.Err() != nil {
+							return
+						}
+						rPath := strings.TrimRight(remoteDir, "/") + "/" + meta[sIdx].Name
+						got, rErr := client.ReadRemoteRange(stripeCtx, rPath, off, want)
+						if rErr != nil {
+							errMu.Lock()
+							if errors.Is(rErr, rclone.ErrRangeNotSupported) {
+								fallbackToStream = true
+							}
+							if badDuringStream < 0 {
+								badDuringStream = sIdx
+								streamErr = rErr
+								cancelStripe()
+							}
+							errMu.Unlock()
+							return
+						}
+						copy(dstBuf[:want], got)
+						if want < chunk {
+							clear(dstBuf[want:chunk])
+						}
+						_, _ = shardHashers[sIdx].Write(dstBuf[:want])
+					}(idx, buf, toRead)
+					shards[idx] = buf
+				}
+				wg.Wait()
+				cancelStripe()
+				if fallbackToStream {
+					break
+				}
+				if badDuringStream >= 0 {
+					break
+				}
+			} else {
+				for _, idx := range remoteSelected {
+					buf := pool[idx][:chunk]
+					shardLen := meta[idx].Bytes
+					var toRead int64
+					if off < shardLen {
+						toRead = minInt64(chunk, shardLen-off)
+						if _, rErr := io.ReadFull(streams[idx], buf[:toRead]); rErr != nil {
+							badDuringStream = idx
+							streamErr = rErr
+							break
+						}
+						_, _ = shardHashers[idx].Write(buf[:toRead])
+					}
+					if toRead < chunk {
+						clear(buf[toRead:chunk])
+					}
+					shards[idx] = buf
+				}
+				if badDuringStream >= 0 {
+					break
+				}
 			}
 
 			if err := enc.ReconstructData(shards); err != nil {
@@ -428,21 +700,20 @@ func restoreWithErasureHeal(
 				return HashPair{}, nil, fmt.Errorf("Reed-Solomon 条带重建失败 (off=%d): %w", off, err)
 			}
 
-			// Write each reconstructed data shard stripe directly to its final file offset (zero extra temp disk!)
+			// Write reconstructed / non-local data slices directly to final file offsets (zero extra temp disk)
 			var stripeBytes int64
 			for d := 0; d < K; d++ {
 				dLen := meta[d].Bytes
 				if off >= dLen {
 					continue
 				}
-				wLen := chunk
-				if dLen-off < wLen {
-					wLen = dLen - off
-				}
-				fileOff := int64(d)*shardSize + off
-				if _, wErr := outFile.WriteAt(shards[d][:wLen], fileOff); wErr != nil {
-					closeAll()
-					return HashPair{}, nil, fmt.Errorf("写入自愈输出文件失败 (off=%d): %w", fileOff, wErr)
+				wLen := minInt64(chunk, dLen-off)
+				if !meta[d].LocalIntact {
+					fileOff := int64(d)*shardSize + off
+					if _, wErr := outFile.WriteAt(shards[d][:wLen], fileOff); wErr != nil {
+						closeAll()
+						return HashPair{}, nil, fmt.Errorf("写入自愈输出文件失败 (off=%d): %w", fileOff, wErr)
+					}
 				}
 				stripeBytes += wLen
 			}
@@ -462,22 +733,31 @@ func restoreWithErasureHeal(
 		}
 		closeAll()
 
+		if fallbackToStream {
+			logs.Add("提示：远端不支持 Range 区间读取，自动回退为顺序流式自愈模式")
+			rangeDisabled = true
+			attempt-- // do not count fallback switch against parity combination budget
+			continue
+		}
+		if ctx.Err() != nil {
+			return HashPair{}, nil, ctx.Err()
+		}
 		if badDuringStream >= 0 {
-			logs.Add("分片 %s 读取中断（%v），标记为损坏并尝试下一组冗余分片", meta[badDuringStream].Name, streamErr)
+			logs.Add("分片 %s 读取中断（%v），标记为不可用并尝试下一组冗余分片", meta[badDuringStream].Name, streamErr)
 			knownBad[badDuringStream] = true
 			continue
 		}
 
-		// Verify every used shard's streamed SHA-256 against manifest to catch silent in-place corruption!
+		// Verify every remotely fetched shard's streamed SHA-256 against manifest to catch silent corruption!
 		corruptFound := false
-		for _, idx := range selected {
+		for _, idx := range remoteSelected {
 			if meta[idx].ExpSHA256 == "" {
 				continue
 			}
 			gotSHA := hex.EncodeToString(shardHashers[idx].Sum(nil))
 			if gotSHA != meta[idx].ExpSHA256 {
 				logs.Add("自愈校验发现静默损坏分片 %s（期望 %s / 实得 %s），已剔除并切换其他冗余片重试",
-					meta[idx].Name, meta[idx].ExpSHA256[:12], gotSHA[:12])
+					meta[idx].Name, shortHash(meta[idx].ExpSHA256), shortHash(gotSHA))
 				knownBad[idx] = true
 				corruptFound = true
 			}
@@ -486,6 +766,9 @@ func restoreWithErasureHeal(
 			continue
 		}
 
+		if err := outFile.Truncate(manifest.TotalBytes); err != nil {
+			return HashPair{}, nil, fmt.Errorf("截断自愈文件至精确长度失败: %w", err)
+		}
 		if err := outFile.Sync(); err != nil {
 			return HashPair{}, nil, fmt.Errorf("自愈文件刷盘失败: %w", err)
 		}
@@ -507,6 +790,13 @@ func restoreWithErasureHeal(
 	}
 
 	return HashPair{}, nil, errors.New("所有纠删冗余组合均无法通过校验，自愈失败")
+}
+
+func minInt64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func computeReaderHashes(ctx context.Context, r io.Reader) (HashPair, error) {

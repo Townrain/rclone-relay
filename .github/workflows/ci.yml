@@ -39,8 +39,13 @@ jobs:
       - name: Go vet
         run: go vet ./...
 
-      - name: Run unit & embedded rclone E2E tests
+      - name: Run unit & embedded rclone E2E tests (Windows)
+        if: runner.os == 'Windows'
         run: go test -v ./...
+
+      - name: Run unit & embedded rclone E2E tests with race detector (Linux)
+        if: runner.os == 'Linux'
+        run: go test -race -v ./...
 
       - name: Build Windows native GUI + CLI
         if: runner.os == 'Windows'

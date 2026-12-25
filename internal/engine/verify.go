@@ -129,6 +129,9 @@ func VerifyRemoteSliceSample(ctx context.Context, client *rclone.Client, localAt
 		}
 		remoteBuf, err := client.ReadRemoteRange(ctx, remoteFile, w.Offset, w.Length)
 		if err != nil {
+			if errors.Is(err, rclone.ErrRangeNotSupported) {
+				return totalSampled, fmt.Errorf("远端不支持 Range 区间抽检（请将校验档位切换为 full 完整校验或 quick 快速探测）: %w", err)
+			}
 			return totalSampled, fmt.Errorf("远端抽检区间 [%d+%d] 回读失败: %w", w.Offset, w.Length, err)
 		}
 		if !bytes.Equal(localBuf, remoteBuf) {

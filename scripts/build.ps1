@@ -4,11 +4,12 @@
 param(
     [ValidateSet('windows/amd64', 'linux/amd64', 'darwin/arm64', 'all')]
     [string]$Target = 'windows/amd64',
-    [string]$Version = '0.3.0',
+    [string]$Version = '0.3.1',
     [switch]$RunTests,
     [switch]$PackClean,
     [switch]$PackWithOpenList,
-    [string]$OpenListExePath = ''
+    [string]$OpenListExePath = '',
+    [string]$OpenListVersion = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -36,23 +37,58 @@ function Populate-BaseStage([string]$StageDir) {
     }
 }
 
-function Fetch-OfficialOpenListExe([string]$DestDir) {
+function Fetch-OfficialOpenListExe([string]$DestDir, [string]$PinVersion = '') {
     $headers = @{ 'User-Agent' = 'rclone-relay-builder' }
     if ($env:GITHUB_TOKEN) {
         $headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)"
     }
-    Step '从 OpenListTeam/OpenList 官方最新 Release 拉取纯净 openlist.exe…'
-    $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/OpenListTeam/OpenList/releases/latest' -Headers $headers
+    $apiUrl = 'https://api.github.com/repos/OpenListTeam/OpenList/releases/latest'
+    if (-not [string]::IsNullOrWhiteSpace($PinVersion)) {
+        $pinTrim = $PinVersion.Trim()
+        if ($pinTrim -notmatch '^[vV]?[0-9A-Za-z._-]+$') {
+            throw "无效的 OpenList 版本标签: $PinVersion"
+        }
+        $apiUrl = "https://api.github.com/repos/OpenListTeam/OpenList/releases/tags/$pinTrim"
+        Step "从 OpenListTeam/OpenList 拉取指定版本 $pinTrim 纯净 openlist.exe…"
+    } else {
+        Step '从 OpenListTeam/OpenList 官方最新 Release 拉取纯净 openlist.exe…'
+    }
+    $rel = Invoke-RestMethod -Uri $apiUrl -Headers $headers
     $asset = $rel.assets | Where-Object { $_.name -eq 'openlist-windows-amd64.zip' } | Select-Object -First 1
     if (-not $asset) {
         $asset = $rel.assets | Where-Object { $_.name -match 'windows-amd64\.zip$' } | Select-Object -First 1
     }
-    if (-not $asset) { throw '未在 OpenListTeam/OpenList 最新 Release 中找到 windows-amd64.zip 资产' }
+    if (-not $asset) { throw '未在 OpenListTeam/OpenList Release 中找到 windows-amd64.zip 资产' }
 
     $tmpZip = Join-Path $DestDir $asset.name
     $tmpExt = Join-Path $DestDir '_ol_extract'
     New-Item -ItemType Directory -Force -Path $tmpExt | Out-Null
     Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpZip -Headers $headers -UseBasicParsing
+
+    $actualSha = (Get-FileHash -Path $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    $expectedSha = ''
+    if ($asset.digest -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+        $expectedSha = $Matches[1].ToLowerInvariant()
+    } else {
+        $csAsset = $rel.assets | Where-Object { $_.name -match '(?i)(checksums|sha256).*\.txt$' } | Select-Object -First 1
+        if ($csAsset) {
+            $csResp = Invoke-WebRequest -Uri $csAsset.browser_download_url -Headers $headers -UseBasicParsing
+            $csText = if ($csResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($csResp.Content) } else { [string]$csResp.Content }
+            foreach ($line in ($csText -split "`r?`n")) {
+                if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$' -and $Matches[2] -eq $asset.name) {
+                    $expectedSha = $Matches[1].ToLowerInvariant()
+                    break
+                }
+            }
+        }
+    }
+    if ($expectedSha) {
+        if ($actualSha -ne $expectedSha) {
+            throw "OpenList 官方压缩包 SHA-256 校验失败！期望=$expectedSha 实得=$actualSha"
+        }
+        Ok "已通过官方 SHA-256 校验: $actualSha"
+    }
+
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::ExtractToDirectory($tmpZip, $tmpExt)
     $found = Get-ChildItem -Path $tmpExt -Recurse -File -Filter 'openlist.exe' | Select-Object -First 1
@@ -80,9 +116,11 @@ try {
 
         if ($goos -eq 'windows' -and $goarch -eq 'amd64') {
             $sysoPath = Join-Path $Root 'cmd\rclone-relay\rsrc_windows_amd64.syso'
-            if (-not (Test-Path $sysoPath)) {
-                Step '生成 Windows 应用清单 (ComCtl32 v6 / PerMonitorV2 DPI) 与图标资源 (.syso)'
-                & go run (Join-Path $Root 'scripts\gen-rsrc.go') -out $sysoPath
+            $genPath  = Join-Path $Root 'scripts\gen-rsrc.go'
+            $needSyso = (-not (Test-Path $sysoPath)) -or ((Get-Item $genPath).LastWriteTimeUtc -gt (Get-Item $sysoPath).LastWriteTimeUtc)
+            if ($needSyso) {
+                Step '生成/更新 Windows 应用清单 (ComCtl32 v6 / PerMonitorV2 DPI) 与图标资源 (.syso)'
+                & go run $genPath -out $sysoPath
                 if ($LASTEXITCODE -ne 0) { throw '生成 .syso 资源失败' }
             }
         }
@@ -131,7 +169,7 @@ try {
             $olBin = $OpenListExePath
             if ([string]::IsNullOrWhiteSpace($olBin)) {
                 New-Item -ItemType Directory -Force -Path $dlTmp | Out-Null
-                $olBin = Fetch-OfficialOpenListExe $dlTmp
+                $olBin = Fetch-OfficialOpenListExe $dlTmp $OpenListVersion
             } elseif (-not (Test-Path $olBin -PathType Leaf)) {
                 throw "指定的 OpenList 可执行文件不存在: $olBin"
             }

@@ -110,6 +110,16 @@ func Upload(ctx context.Context, client *rclone.Client, req UploadRequest, onPro
 		return UploadResult{}, err
 	}
 
+	// Enforce safety invariant even if Upload() is invoked programmatically without Profile.Validate().
+	verifyMode := strings.ToLower(strings.TrimSpace(req.Transfer.VerifyMode))
+	if verifyMode == "" {
+		verifyMode = "full"
+	}
+	req.Transfer.VerifyMode = verifyMode
+	if req.Transfer.DeleteLocal && verifyMode == "none" {
+		return fail("direct", 0, errors.New("启用「校验通过后删除本地源文件」时，不允许将校验档位设为 none（不校验）"))
+	}
+
 	// Validate source path and prevent accidentally uploading sensitive program/key files.
 	srcAbs, err := filepath.Abs(strings.TrimSpace(req.SourcePath))
 	if err != nil {
@@ -144,6 +154,10 @@ func Upload(ctx context.Context, client *rclone.Client, req UploadRequest, onPro
 	if plan.UseSlice {
 		mode = "slice"
 	}
+	totalPlannedBytes := plan.TotalBytes
+	for _, pp := range plan.ParityParts {
+		totalPlannedBytes += pp.Length
+	}
 	logs.Add("源: %s (%s) -> %s | 模式: %s | 校验: %s | 纠删冗余: %d 片 | 限速: %s",
 		srcAbs, config.FormatBytes(plan.TotalBytes), dest, mode, req.Transfer.VerifyMode,
 		plan.ParityShards, fallbackStr(client.BandwidthLimit, "不限速"))
@@ -153,13 +167,13 @@ func Upload(ctx context.Context, client *rclone.Client, req UploadRequest, onPro
 		Mode:       mode,
 		Phase:      "scan",
 		Active:     true,
-		TotalBytes: plan.TotalBytes,
-		SliceTotal: plan.PartCount,
+		TotalBytes: totalPlannedBytes,
+		SliceTotal: plan.PartCount + plan.ParityShards,
 		Message:    plan.Reason,
 	})
 
 	if plan.UseSlice {
-		return uploadSliced(ctx, client, req, plan, startedAt, logs, emit, fail)
+		return uploadSliced(ctx, client, req, plan, totalPlannedBytes, startedAt, logs, emit, fail)
 	}
 	return uploadDirect(ctx, client, req, plan, startedAt, logs, emit, fail)
 }
@@ -203,6 +217,7 @@ func uploadSliced(
 	client *rclone.Client,
 	req UploadRequest,
 	plan SlicePlan,
+	totalPlannedBytes int64,
 	startedAt time.Time,
 	logs *LogRing,
 	emit func(ProgressSnapshot),
@@ -212,7 +227,7 @@ func uploadSliced(
 	existing := map[string]int64{}
 	existingParity := map[string]int64{}
 
-	// Inspect remote directory for resume & conflicting slice plans of the exact same file (BaseName+Ext).
+	// Inspect remote directory for resume & conflicting slice/parity plans of the exact same file.
 	entries, listErr := client.LsfFiles(ctx, dest)
 	if listErr != nil {
 		if req.Transfer.Resume {
@@ -220,6 +235,8 @@ func uploadSliced(
 		}
 	} else {
 		var conflicts []string
+		var parityConflicts []string
+		var staleParityCount int
 		for _, e := range entries {
 			if m := partFileRe.FindStringSubmatch(e.Path); m != nil {
 				if m[1] != plan.BaseName || m[4] != plan.Ext {
@@ -237,7 +254,16 @@ func uploadSliced(
 				continue
 			}
 			if pm := parityFileRe.FindStringSubmatch(e.Path); pm != nil && pm[1] == plan.FileName {
-				existingParity[e.Path] = e.Size
+				pTot, _ := strconv.Atoi(pm[3])
+				if plan.ParityShards > 0 {
+					if pTot != plan.ParityShards {
+						parityConflicts = append(parityConflicts, e.Path)
+						continue
+					}
+					existingParity[e.Path] = e.Size
+				} else {
+					staleParityCount++
+				}
 			}
 		}
 		if len(conflicts) > 0 {
@@ -245,46 +271,74 @@ func uploadSliced(
 			if len(conflicts) > 1 {
 				sample = fmt.Sprintf("%s 等 %d 个旧分片", conflicts[0], len(conflicts))
 			}
-			return fail("slice", plan.TotalBytes, fmt.Errorf(
+			return fail("slice", totalPlannedBytes, fmt.Errorf(
 				"云端目录 %s 已存在同名文件的不同分片方案（%s，本次计划为 %d 片），为防混拼损坏已中止；请清理旧分片、改回原分片大小或更换目标目录",
 				dest, sample, plan.PartCount))
+		}
+		if len(parityConflicts) > 0 {
+			sample := parityConflicts[0]
+			if len(parityConflicts) > 1 {
+				sample = fmt.Sprintf("%s 等 %d 个旧纠删片", parityConflicts[0], len(parityConflicts))
+			}
+			return fail("slice", totalPlannedBytes, fmt.Errorf(
+				"云端目录 %s 已存在同名文件的不同纠删冗余方案（%s，本次计划为 %d 个校验片），为防冗余混淆已中止；请先清理旧 .parity*.rs 文件或改回原冗余片数",
+				dest, sample, plan.ParityShards))
+		}
+		if staleParityCount > 0 {
+			logs.Add("提示：远端目录存在 %d 个旧纠删校验片（*.parity*.rs），本次未启用纠删冗余；若源文件内容已变更请清理旧校验片", staleParityCount)
 		}
 		if req.Transfer.Resume {
 			logs.Add("断点续传检查：远端已有 %d 个同方案数据分片、%d 个纠删校验片", len(existing), len(existingParity))
 		}
 	}
 
-	// Load prior verified digests from BOTH local progressive receipt AND optional remote .relay.json manifest
-	// (enabling cross-machine verified resume!).
-	priorVerified := loadPriorVerifiedSlices(req.LogDir, plan, dest)
-	if rmManifest, mErr := loadRemoteManifest(ctx, client, dest, plan.FileName); mErr == nil &&
-		rmManifest.TotalBytes == plan.TotalBytes && rmManifest.DataShards == plan.PartCount {
-		for _, s := range rmManifest.DataSlices {
-			if _, ok := priorVerified[s.Name]; !ok && (s.MD5 != "" || s.SHA256 != "") {
-				priorVerified[s.Name] = HashPair{MD5: s.MD5, SHA256: s.SHA256}
+	// Load prior FULL-verified digests ONLY (never blindly trust unverified quick/none runs!).
+	localPrev := loadLocalReceipt(req.LogDir, plan, dest)
+	priorFullVerified := map[string]HashPair{}
+	if localPrev != nil && strings.EqualFold(localPrev.VerifyMode, "full") {
+		for _, s := range localPrev.Slices {
+			if s.Verified && (s.MD5 != "" || s.SHA256 != "") {
+				priorFullVerified[s.Name] = HashPair{MD5: s.MD5, SHA256: s.SHA256}
 			}
 		}
-		for _, s := range rmManifest.ParitySlices {
-			if _, ok := priorVerified[s.Name]; !ok && (s.MD5 != "" || s.SHA256 != "") {
-				priorVerified[s.Name] = HashPair{MD5: s.MD5, SHA256: s.SHA256}
+		for _, s := range localPrev.ParitySlices {
+			if s.Verified && (s.MD5 != "" || s.SHA256 != "") {
+				priorFullVerified[s.Name] = HashPair{MD5: s.MD5, SHA256: s.SHA256}
+			}
+		}
+	}
+
+	var rmPrev *RemoteManifest
+	if m, mErr := loadRemoteManifest(ctx, client, dest, plan.FileName); mErr == nil &&
+		m.TotalBytes == plan.TotalBytes && m.DataShards == plan.PartCount {
+		rmPrev = m
+		if strings.EqualFold(m.VerifyMode, "full") {
+			for _, s := range m.DataSlices {
+				if s.Verified && (s.MD5 != "" || s.SHA256 != "") {
+					if _, ok := priorFullVerified[s.Name]; !ok {
+						priorFullVerified[s.Name] = HashPair{MD5: s.MD5, SHA256: s.SHA256}
+					}
+				}
+			}
+			for _, s := range m.ParitySlices {
+				if s.Verified && (s.MD5 != "" || s.SHA256 != "") {
+					if _, ok := priorFullVerified[s.Name]; !ok {
+						priorFullVerified[s.Name] = HashPair{MD5: s.MD5, SHA256: s.SHA256}
+					}
+				}
 			}
 		}
 	}
 
 	file, err := os.Open(plan.SourcePath)
 	if err != nil {
-		return fail("slice", plan.TotalBytes, fmt.Errorf("打开源文件失败: %w", err))
+		return fail("slice", totalPlannedBytes, fmt.Errorf("打开源文件失败: %w", err))
 	}
 	defer file.Close()
 
 	modTime := time.Now()
 	if fi, stErr := file.Stat(); stErr == nil {
 		modTime = fi.ModTime()
-	}
-
-	var totalPlannedBytes int64 = plan.TotalBytes
-	for _, pp := range plan.ParityParts {
-		totalPlannedBytes += pp.Length
 	}
 
 	tracker := NewSpeedTracker(totalPlannedBytes, req.Transfer.StallSeconds)
@@ -297,7 +351,7 @@ func uploadSliced(
 
 	persistProgressiveReceipt := func(fileMD5, fileSHA256 string) string {
 		return writeUploadReceipt(req.LogDir, UploadReceipt{
-			Schema:       3,
+			Schema:       4,
 			Source:       plan.SourcePath,
 			FileName:     plan.FileName,
 			BaseName:     plan.BaseName,
@@ -325,7 +379,7 @@ func uploadSliced(
 		remoteFile := dest + "/" + part.Name
 		fullHashAlreadyFed := false
 
-		// Resume skip check: size + mode-appropriate integrity verification.
+		// Resume skip check: size + live mode-appropriate integrity verification.
 		if req.Transfer.Resume {
 			if remoteSz, ok := existing[part.Name]; ok {
 				if remoteSz == part.Length {
@@ -338,8 +392,8 @@ func uploadSliced(
 					canSkip := true
 					verifiedSkip := false
 					skipReason := "大小一致"
-					prior := priorVerified[part.Name]
-					priorMatch := (prior.SHA256 != "" && prior.SHA256 == localHP.SHA256) ||
+					prior := priorFullVerified[part.Name]
+					priorFullMatch := (prior.SHA256 != "" && prior.SHA256 == localHP.SHA256) ||
 						(prior.SHA256 == "" && prior.MD5 != "" && prior.MD5 == localHP.MD5)
 
 					switch req.Transfer.VerifyMode {
@@ -355,9 +409,26 @@ func uploadSliced(
 								logs.Add("[%d/%d] %s 远端 MD5 不一致（本地 %s / 云端 %s），将重传",
 									part.Index, plan.PartCount, part.Name, localHP.MD5, remoteMD5)
 							}
-						case priorMatch:
-							verifiedSkip = true
-							skipReason = "大小与已校验回执/清单哈希一致"
+						case priorFullMatch:
+							// Even with a prior full-verified receipt/manifest, live-check via 4 MiB Range sample
+							// (which is 100% full read on slices <= 4 MiB) to catch silent cloud corruption!
+							sampled, sErr := VerifyRemoteSliceSample(ctx, client, file, part.Offset, part.Length, remoteFile)
+							if sErr == nil {
+								verifiedSkip = true
+								skipReason = fmt.Sprintf("已校验回执一致 + 实时抽检(%s)通过", config.FormatBytes(sampled))
+							} else if errors.Is(sErr, rclone.ErrRangeNotSupported) {
+								streamHP, rErr := StreamRemoteHashes(ctx, client, remoteFile)
+								if rErr == nil && streamHP.SHA256 == localHP.SHA256 {
+									verifiedSkip = true
+									skipReason = "大小与回读 SHA-256 一致"
+								} else {
+									canSkip = false
+									logs.Add("[%d/%d] %s 远端不支持 Range 且回读校验未通过，将重传", part.Index, plan.PartCount, part.Name)
+								}
+							} else {
+								canSkip = false
+								logs.Add("[%d/%d] %s 实时核验未通过（%v），将重传", part.Index, plan.PartCount, part.Name, sErr)
+							}
 						default:
 							done, pct, _, _, _ := tracker.Sample()
 							emit(ProgressSnapshot{
@@ -382,15 +453,21 @@ func uploadSliced(
 							}
 						}
 					case "sample":
-						if priorMatch {
+						// Always perform live 4 MiB Range sample check against remote (never skip blindly on JSON)
+						if sampled, sErr := VerifyRemoteSliceSample(ctx, client, file, part.Offset, part.Length, remoteFile); sErr == nil {
 							verifiedSkip = true
-							skipReason = "大小与已校验回执/清单一致"
-						} else if sampled, sErr := VerifyRemoteSliceSample(ctx, client, file, part.Offset, part.Length, remoteFile); sErr == nil {
-							verifiedSkip = true
-							skipReason = fmt.Sprintf("大小与抽检回读(%s)一致", config.FormatBytes(sampled))
+							skipReason = fmt.Sprintf("大小与实时抽检(%s)一致", config.FormatBytes(sampled))
 						} else {
 							canSkip = false
 							logs.Add("[%d/%d] %s 抽检核验未通过（%v），将重传", part.Index, plan.PartCount, part.Name, sErr)
+						}
+					case "quick":
+						// Direct NewObject stat bypasses stale directory list cache
+						if liveSz, sErr := client.StatRemote(ctx, remoteFile); sErr == nil && liveSz == part.Length {
+							skipReason = "单对象探测大小一致"
+						} else {
+							canSkip = false
+							logs.Add("[%d/%d] %s 单对象探测不一致（%v），将重传", part.Index, plan.PartCount, part.Name, sErr)
 						}
 					}
 
@@ -501,6 +578,29 @@ func uploadSliced(
 		_ = persistProgressiveReceipt("", "")
 	}
 
+	// Whole-file hashes are now finalized right after Stage 1 (zero extra disk reads).
+	fileMD5 := hex.EncodeToString(fullMD5.Sum(nil))
+	fileSHA256 := hex.EncodeToString(fullSHA.Sum(nil))
+
+	// Because RS parity is a deterministic function of (source file, K, P, shardSize),
+	// if a prior receipt or manifest has the EXACT same whole-file SHA-256 and ParityShards,
+	// we already know each parity shard's exact local MD5/SHA-256 without re-reading the entire source file!
+	knownParityHP := map[string]HashPair{}
+	if localPrev != nil && localPrev.FileSHA256 == fileSHA256 && localPrev.ParityShards == plan.ParityShards {
+		for _, ps := range localPrev.ParitySlices {
+			if ps.MD5 != "" && ps.SHA256 != "" {
+				knownParityHP[ps.Name] = HashPair{MD5: ps.MD5, SHA256: ps.SHA256}
+			}
+		}
+	}
+	if rmPrev != nil && rmPrev.FileSHA256 == fileSHA256 && rmPrev.ParityShards == plan.ParityShards {
+		for _, ps := range rmPrev.ParitySlices {
+			if _, ok := knownParityHP[ps.Name]; !ok && ps.MD5 != "" && ps.SHA256 != "" {
+				knownParityHP[ps.Name] = HashPair{MD5: ps.MD5, SHA256: ps.SHA256}
+			}
+		}
+	}
+
 	// ===== Stage 2: Optional Systematic Reed-Solomon Parity Shards (zero temp disk) =====
 	for pIdx, pPart := range plan.ParityParts {
 		if err := ctx.Err(); err != nil {
@@ -512,44 +612,93 @@ func uploadSliced(
 			return fail("slice", totalPlannedBytes, err)
 		}
 
-		// Check resume skip for parity shard
+		// Check resume skip for parity shard without unnecessary full-file RS recomputation
 		if req.Transfer.Resume {
 			if remoteSz, ok := existingParity[pPart.Name]; ok && remoteSz == pPart.Length {
-				localPHP, hErr := computeReaderHashes(ctx, io.NewSectionReader(parityAt, 0, pPart.Length))
-				if hErr != nil {
-					return fail("slice", totalPlannedBytes, fmt.Errorf("计算纠删片 %s 哈希失败: %w", pPart.Name, hErr))
+				localPHP, hasKnown := knownParityHP[pPart.Name]
+				ensureLocalPHP := func() error {
+					if hasKnown {
+						return nil
+					}
+					hp, hErr := computeReaderHashes(ctx, io.NewSectionReader(parityAt, 0, pPart.Length))
+					if hErr != nil {
+						return hErr
+					}
+					localPHP = hp
+					hasKnown = true
+					return nil
 				}
+
 				canSkip := true
 				verifiedSkip := false
-				prior := priorVerified[pPart.Name]
-				priorMatch := (prior.SHA256 != "" && prior.SHA256 == localPHP.SHA256) ||
-					(prior.SHA256 == "" && prior.MD5 != "" && prior.MD5 == localPHP.MD5)
+				skipReason := "大小一致"
 
 				switch req.Transfer.VerifyMode {
 				case "full":
+					if err := ensureLocalPHP(); err != nil {
+						return fail("slice", totalPlannedBytes, fmt.Errorf("计算纠删片 %s 哈希失败: %w", pPart.Name, err))
+					}
+					prior := priorFullVerified[pPart.Name]
+					priorFullMatch := (prior.SHA256 != "" && prior.SHA256 == localPHP.SHA256) ||
+						(prior.SHA256 == "" && prior.MD5 != "" && prior.MD5 == localPHP.MD5)
+
 					if rMD5, _ := client.RemoteMD5(ctx, remoteParity); rMD5 != "" {
 						if rMD5 == localPHP.MD5 {
 							verifiedSkip = true
+							skipReason = "远端 MD5 一致"
 						} else {
 							canSkip = false
+							logs.Add("[RS %d/%d] %s 远端 MD5 不一致，将重传", pPart.Index, plan.ParityShards, pPart.Name)
 						}
-					} else if priorMatch {
-						verifiedSkip = true
+					} else if priorFullMatch {
+						if sampled, sErr := VerifyRemoteSliceSample(ctx, client, parityAt, 0, pPart.Length, remoteParity); sErr == nil {
+							verifiedSkip = true
+							skipReason = fmt.Sprintf("已校验回执一致 + 实时抽检(%s)通过", config.FormatBytes(sampled))
+						} else if errors.Is(sErr, rclone.ErrRangeNotSupported) {
+							if sHP, rErr := StreamRemoteHashes(ctx, client, remoteParity); rErr == nil && sHP.SHA256 == localPHP.SHA256 {
+								verifiedSkip = true
+								skipReason = "回读 SHA-256 一致"
+							} else {
+								canSkip = false
+								logs.Add("[RS %d/%d] %s 回读校验未通过，将重传", pPart.Index, plan.ParityShards, pPart.Name)
+							}
+						} else {
+							canSkip = false
+							logs.Add("[RS %d/%d] %s 实时抽检未通过（%v），将重传", pPart.Index, plan.ParityShards, pPart.Name, sErr)
+						}
 					} else if sHP, sErr := StreamRemoteHashes(ctx, client, remoteParity); sErr == nil && sHP.SHA256 == localPHP.SHA256 {
 						verifiedSkip = true
+						skipReason = "回读 SHA-256 一致"
 					} else {
 						canSkip = false
+						if sErr != nil {
+							logs.Add("[RS %d/%d] %s 回读核验失败（%v），将重传", pPart.Index, plan.ParityShards, pPart.Name, sErr)
+						} else {
+							logs.Add("[RS %d/%d] %s 回读 SHA-256 不一致，将重传", pPart.Index, plan.ParityShards, pPart.Name)
+						}
 					}
 				case "sample":
-					if priorMatch {
+					if sampled, sErr := VerifyRemoteSliceSample(ctx, client, parityAt, 0, pPart.Length, remoteParity); sErr == nil {
 						verifiedSkip = true
-					} else if _, sErr := VerifyRemoteSliceSample(ctx, client, parityAt, 0, pPart.Length, remoteParity); sErr == nil {
-						verifiedSkip = true
+						skipReason = fmt.Sprintf("实时抽检(%s)通过", config.FormatBytes(sampled))
 					} else {
 						canSkip = false
+						logs.Add("[RS %d/%d] %s 抽检核验未通过（%v），将重传", pPart.Index, plan.ParityShards, pPart.Name, sErr)
+					}
+				case "quick":
+					if liveSz, sErr := client.StatRemote(ctx, remoteParity); sErr == nil && liveSz == pPart.Length {
+						skipReason = "单对象探测大小一致"
+					} else {
+						canSkip = false
+						logs.Add("[RS %d/%d] %s 单对象探测不一致（%v），将重传", pPart.Index, plan.ParityShards, pPart.Name, sErr)
 					}
 				}
+
 				if canSkip {
+					// Populate parity shard digest for the remote manifest (instant if knownParityHP matched fileSHA256)
+					if err := ensureLocalPHP(); err != nil {
+						return fail("slice", totalPlannedBytes, fmt.Errorf("计算纠删片 %s 哈希失败: %w", pPart.Name, err))
+					}
 					skipped++
 					completedBytes += pPart.Length
 					tracker.SetDoneBytes(completedBytes)
@@ -562,7 +711,19 @@ func uploadSliced(
 						Verified: verifiedSkip,
 						Skipped:  true,
 					})
-					logs.Add("[RS %d/%d] %s 跳过（已存在且校验一致）", pPart.Index, plan.ParityShards, pPart.Name)
+					_ = persistProgressiveReceipt(fileMD5, fileSHA256)
+					logs.Add("[RS %d/%d] %s 跳过（%s, sha256=%s…）",
+						pPart.Index, plan.ParityShards, pPart.Name, skipReason, shortHash(localPHP.SHA256))
+					done, pct, spd, eta, stalled := tracker.Sample()
+					emit(ProgressSnapshot{
+						Mode: "slice", Phase: "parity", Active: true,
+						TotalBytes: totalPlannedBytes, DoneBytes: done, Percent: pct,
+						SpeedBps: spd, EtaSec: eta, Stalled: stalled,
+						SliceIndex: pPart.Index, SliceTotal: plan.ParityShards, SliceName: pPart.Name,
+						SliceBytes: pPart.Length, SliceDone: pPart.Length, SlicePercent: 100,
+						SkippedSlices: skipped,
+						Message:       fmt.Sprintf("纠删片 %d/%d 已存在（%s），跳过", pPart.Index, plan.ParityShards, skipReason),
+					})
 					continue
 				}
 			}
@@ -617,8 +778,8 @@ func uploadSliced(
 		if vErr != nil {
 			return fail("slice", totalPlannedBytes, fmt.Errorf("纠删片 %s 校验失败（未删本地）: %w", pPart.Name, vErr))
 		}
-		logs.Add("[RS %d/%d] %s 上传并校验通过 (sha256=%s…, %.1fs)",
-			pPart.Index, plan.ParityShards, pPart.Name, shortHash(pHP.SHA256), time.Since(pStart).Seconds())
+		logs.Add("[RS %d/%d] %s 上传完成 (%s, sha256=%s…, %.1fs)",
+			pPart.Index, plan.ParityShards, pPart.Name, verifyStatusTag(req.Transfer.VerifyMode), shortHash(pHP.SHA256), time.Since(pStart).Seconds())
 
 		completedBytes += pPart.Length
 		tracker.SetDoneBytes(completedBytes)
@@ -631,16 +792,13 @@ func uploadSliced(
 			Verified: verified,
 			Skipped:  false,
 		})
-		_ = persistProgressiveReceipt("", "")
+		_ = persistProgressiveReceipt(fileMD5, fileSHA256)
 	}
-
-	fileMD5 := hex.EncodeToString(fullMD5.Sum(nil))
-	fileSHA256 := hex.EncodeToString(fullSHA.Sum(nil))
 
 	// ===== Stage 3: Write tiny (~2 KB) remote plain-JSON manifest (.relay.json) =====
 	if plan.TotalBytes > 0 {
 		rmManifest := RemoteManifest{
-			Schema:       3,
+			Schema:       4,
 			FileName:     plan.FileName,
 			BaseName:     plan.BaseName,
 			Ext:          plan.Ext,
@@ -648,6 +806,7 @@ func uploadSliced(
 			ShardSize:    plan.Parts[0].Length,
 			DataShards:   plan.PartCount,
 			ParityShards: plan.ParityShards,
+			VerifyMode:   req.Transfer.VerifyMode,
 			FileMD5:      fileMD5,
 			FileSHA256:   fileSHA256,
 			CreatedAt:    time.Now().Format(time.RFC3339),
@@ -656,12 +815,12 @@ func uploadSliced(
 		}
 		for _, s := range receiptSlices {
 			rmManifest.DataSlices = append(rmManifest.DataSlices, ManifestShard{
-				Index: s.Index, Name: s.Name, Bytes: s.Bytes, MD5: s.MD5, SHA256: s.SHA256,
+				Index: s.Index, Name: s.Name, Bytes: s.Bytes, MD5: s.MD5, SHA256: s.SHA256, Verified: s.Verified,
 			})
 		}
 		for _, s := range parityReceipts {
 			rmManifest.ParitySlices = append(rmManifest.ParitySlices, ManifestShard{
-				Index: s.Index, Name: s.Name, Bytes: s.Bytes, MD5: s.MD5, SHA256: s.SHA256,
+				Index: s.Index, Name: s.Name, Bytes: s.Bytes, MD5: s.MD5, SHA256: s.SHA256, Verified: s.Verified,
 			})
 		}
 		if mErr := saveRemoteManifest(ctx, client, dest, rmManifest); mErr != nil {
@@ -679,12 +838,13 @@ func uploadSliced(
 		logs.Add("本地上传回执已写入: %s (MD5: %s | SHA-256: %s)", receiptPath, fileMD5, fileSHA256)
 	}
 
+	totalShardsDone := plan.PartCount + plan.ParityShards
 	deleted := false
 	if req.Transfer.DeleteLocal {
 		emit(ProgressSnapshot{
 			Mode: "slice", Phase: "delete", Active: true,
 			TotalBytes: totalPlannedBytes, DoneBytes: totalPlannedBytes, Percent: 100,
-			SliceIndex: plan.PartCount, SliceTotal: plan.PartCount, SkippedSlices: skipped,
+			SliceIndex: totalShardsDone, SliceTotal: totalShardsDone, SkippedSlices: skipped,
 			MD5: fileMD5, SHA256: fileSHA256,
 			Message: "所有分片校验通过，正在经安全闸门删除本地源文件…",
 		})
@@ -704,7 +864,7 @@ func uploadSliced(
 	emit(ProgressSnapshot{
 		Mode: "slice", Phase: "done", Active: false,
 		TotalBytes: totalPlannedBytes, DoneBytes: totalPlannedBytes, Percent: 100,
-		SliceIndex: plan.PartCount, SliceTotal: plan.PartCount, SlicePercent: 100,
+		SliceIndex: totalShardsDone, SliceTotal: totalShardsDone, SlicePercent: 100,
 		SkippedSlices: skipped, MD5: fileMD5, SHA256: fileSHA256, ReceiptPath: receiptPath,
 		Message: fmt.Sprintf("分卷上传完成（%d 片%s，跳过 %d，SHA-256: %s…）", plan.PartCount, parityNote, skipped, shortHash(fileSHA256)),
 	})
@@ -1023,9 +1183,12 @@ func uploadDirect(
 	}
 
 	// Compute whole-file MD5 + SHA-256 for the local receipt before any gated deletion.
-	hp, _ := computeLocalFileHashes(ctx, plan.SourcePath)
+	hp, hErr := computeLocalFileHashes(ctx, plan.SourcePath)
+	if hErr != nil {
+		return fail("direct", plan.TotalBytes, fmt.Errorf("计算本地源文件完整哈希失败（未删除本地文件）: %w", hErr))
+	}
 	receiptPath := writeUploadReceipt(req.LogDir, UploadReceipt{
-		Schema:     3,
+		Schema:     4,
 		Source:     plan.SourcePath,
 		FileName:   plan.FileName,
 		BaseName:   plan.BaseName,
@@ -1085,33 +1248,22 @@ func receiptFilePath(logDir, fileName string) string {
 	return filepath.Join(logDir, "receipts", safe+".receipt.json")
 }
 
-func loadPriorVerifiedSlices(logDir string, plan SlicePlan, dest string) map[string]HashPair {
-	out := map[string]HashPair{}
+func loadLocalReceipt(logDir string, plan SlicePlan, dest string) *UploadReceipt {
 	if strings.TrimSpace(logDir) == "" {
-		return out
+		return nil
 	}
 	raw, err := os.ReadFile(receiptFilePath(logDir, plan.FileName))
 	if err != nil {
-		return out
+		return nil
 	}
 	var prev UploadReceipt
 	if err := json.Unmarshal(raw, &prev); err != nil {
-		return out
+		return nil
 	}
 	if prev.Dest != dest || prev.TotalBytes != plan.TotalBytes || prev.SliceCount != plan.PartCount {
-		return out
+		return nil
 	}
-	for _, s := range prev.Slices {
-		if s.Verified && (s.MD5 != "" || s.SHA256 != "") {
-			out[s.Name] = HashPair{MD5: s.MD5, SHA256: s.SHA256}
-		}
-	}
-	for _, s := range prev.ParitySlices {
-		if s.Verified && (s.MD5 != "" || s.SHA256 != "") {
-			out[s.Name] = HashPair{MD5: s.MD5, SHA256: s.SHA256}
-		}
-	}
-	return out
+	return &prev
 }
 
 func writeUploadReceipt(logDir string, rcpt UploadReceipt) string {

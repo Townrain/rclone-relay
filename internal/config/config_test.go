@@ -82,6 +82,18 @@ func TestProfileValidateAndDestination(t *testing.T) {
 		t.Fatalf("expected valid when 6G <= 8G: %v", err)
 	}
 
+	// Safety invariant: DeleteLocal must NEVER be allowed with VerifyMode == "none"
+	p.Transfer.DeleteLocal = true
+	p.Transfer.VerifyMode = "none"
+	if err := p.Validate(); err == nil {
+		t.Fatalf("expected error when delete_local=true with verify_mode=none")
+	}
+	p.Transfer.VerifyMode = "sample"
+	if err := p.Validate(); err != nil {
+		t.Fatalf("expected valid when delete_local=true with verify_mode=sample: %v", err)
+	}
+	p.Transfer.DeleteLocal = false
+
 	if _, err := Destination("mychunk", ""); err == nil {
 		t.Fatalf("expected error when remote path is empty (root protection)")
 	}

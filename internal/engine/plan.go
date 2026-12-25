@@ -86,6 +86,9 @@ func BuildSlicePlan(sourcePath string, totalBytes int64, cfg config.TransferConf
 		plan.UseSlice = false
 		plan.PartCount = 1
 		plan.Reason = "已设定为仅直传模式（不分片）"
+		if cfg.ParityShards > 0 {
+			plan.Reason += "；提示：直传模式不生成纠删冗余片，如需纠删保护请启用分片"
+		}
 		return plan, nil
 	case "always":
 		plan.UseSlice = true
@@ -103,6 +106,9 @@ func BuildSlicePlan(sourcePath string, totalBytes int64, cfg config.TransferConf
 					config.FormatBytes(totalBytes), config.FormatBytes(threshold))
 			} else {
 				plan.Reason = "自动分片阈值为 0（关闭），走普通直传"
+			}
+			if cfg.ParityShards > 0 {
+				plan.Reason += "；提示：未触发分片时不生成纠删冗余片（改用强制分片或调小阈值可生效）"
 			}
 			return plan, nil
 		}

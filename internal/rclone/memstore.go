@@ -156,6 +156,7 @@ func (s *MemoryStorage) ParseINI(raw []byte) {
 	s.sections = map[string]map[string]string{}
 	s.order = nil
 
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	var curName string
 	var lastKey string
 	var backslashCont bool
@@ -180,9 +181,13 @@ func (s *MemoryStorage) ParseINI(raw []byte) {
 			continue
 		}
 
-		// Indented continuation line (goconfig multiline value syntax, e.g. PEM keys / JSON)
+		// Indented continuation line (goconfig multiline value syntax, e.g. SSH PEM keys with base64 '=' padding / JSON)
 		if curName != "" && lastKey != "" && (strings.HasPrefix(rawLine, " ") || strings.HasPrefix(rawLine, "\t")) {
-			if !strings.Contains(trimmed, "=") || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "}") || strings.HasPrefix(trimmed, `"`) {
+			alreadyMultiline := strings.Contains(s.sections[curName][lastKey], "\n")
+			base64Padded := strings.HasSuffix(trimmed, "=") && !strings.ContainsAny(trimmed, " \t")
+			if alreadyMultiline || base64Padded || !strings.Contains(trimmed, "=") ||
+				strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "{") ||
+				strings.HasPrefix(trimmed, "}") || strings.HasPrefix(trimmed, `"`) {
 				s.sections[curName][lastKey] += "\n" + trimmed
 				continue
 			}
@@ -301,7 +306,7 @@ func LooksLikeRcloneConf(path string) (isConf bool, encrypted bool) {
 
 	buf := make([]byte, 64*1024)
 	n, _ := f.Read(buf)
-	raw := buf[:n]
+	raw := bytes.TrimPrefix(buf[:n], []byte{0xEF, 0xBB, 0xBF})
 	if bytes.Contains(raw, []byte("RCLONE_ENCRYPT_V0:")) {
 		return true, true
 	}

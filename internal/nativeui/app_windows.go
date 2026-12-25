@@ -740,6 +740,36 @@ func (a *App) reapplyFonts() {
 	}
 }
 
+func parseIntRaw(s string, def int) int {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return def
+	}
+	v, err := strconv.Atoi(t)
+	if err != nil {
+		return def
+	}
+	return v
+}
+
+func (a *App) validateNumericInputs() error {
+	if !checkGet(a.radNever) {
+		if t := strings.TrimSpace(getWindowText(a.editParity)); t != "" {
+			v, err := strconv.Atoi(t)
+			if err != nil || v < 0 || v > 32 {
+				return fmt.Errorf("纠删冗余片数必须为 0~32 的整数，当前输入: %q", t)
+			}
+		}
+	}
+	if t := strings.TrimSpace(getWindowText(a.editTransfers)); t != "" {
+		v, err := strconv.Atoi(t)
+		if err != nil || v < 1 || v > 32 {
+			return fmt.Errorf("直传并发数必须为 1~32 的整数，当前输入: %q", t)
+		}
+	}
+	return nil
+}
+
 func parseIntOr(s string, def, minV, maxV int) int {
 	v, err := strconv.Atoi(strings.TrimSpace(s))
 	if err != nil {

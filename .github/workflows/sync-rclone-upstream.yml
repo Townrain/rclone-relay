@@ -89,7 +89,7 @@ jobs:
         run: |
           $rcloneVer = $env:RCLONE_LATEST
           $dateTag = (Get-Date).ToUniversalTime().ToString("yyyy.MM.dd")
-          $baseVer = "0.3.0"
+          $baseVer = "0.3.1"
           $mkMatch = Select-String -Path Makefile -Pattern '^VERSION\s*\?=\s*(.+)$' | Select-Object -First 1
           if ($mkMatch -and $mkMatch.Matches.Count -gt 0) {
             $baseVer = $mkMatch.Matches[0].Groups[1].Value.Trim()
@@ -182,6 +182,8 @@ jobs:
             go.sum
 
       # Mode 2 (Hands-free auto-release mode): Enable by setting repo var AUTO_RELEASE_ON_RCLONE_UPDATE=true
+      # Note: Requires branch rulesets to allow pushes by github-actions[bot] (otherwise use default PR Mode 1).
+      # Also note: auto-sync publishes portable artifacts; full dual-ZIP releases (including OpenList) are built by release.yml.
       - name: Commit go.mod/go.sum and tag release
         if: steps.check.outputs.updated == 'true' && (github.event.inputs.auto_publish_release == 'true' || vars.AUTO_RELEASE_ON_RCLONE_UPDATE == 'true')
         shell: pwsh

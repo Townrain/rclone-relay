@@ -190,6 +190,10 @@ func (a *App) onStartUpload() {
 		msgBox(a.hwnd, "参数不完整", "请先选择或拖入要上传的本地源文件。", mbOK|mbIconWarning)
 		return
 	}
+	if err := a.validateNumericInputs(); err != nil {
+		msgBox(a.hwnd, "参数校验失败", err.Error(), mbOK|mbIconWarning)
+		return
+	}
 	p := a.collectProfileFromUI()
 	if err := p.Validate(); err != nil {
 		msgBox(a.hwnd, "参数校验失败", err.Error(), mbOK|mbIconWarning)
@@ -307,6 +311,12 @@ func (a *App) onScanRestore() {
 				status := "完整"
 				if len(g.MixedTotals) > 0 {
 					status = fmt.Sprintf("方案冲突 %v", g.MixedTotals)
+				} else if len(g.ParityMixedTotals) > 0 || len(g.ParityDupParts) > 0 {
+					prefix := "纠删片方案冲突"
+					if g.Complete {
+						prefix = "数据片完整（纠删片冲突）"
+					}
+					status = fmt.Sprintf("%s totals:%v dup:%v", prefix, g.ParityMixedTotals, g.ParityDupParts)
 				} else if !g.Complete && g.HealPossible {
 					status = fmt.Sprintf("可 RS 自愈（缺片 %v，含 %d 校验片）", g.MissingParts, g.ParityCount)
 				} else if !g.Complete {
@@ -456,6 +466,10 @@ func (a *App) onCleanup(dryRun bool) {
 }
 
 func (a *App) onApplySettings(saveFile bool) {
+	if err := a.validateNumericInputs(); err != nil {
+		msgBox(a.hwnd, "配置校验失败", err.Error(), mbOK|mbIconWarning)
+		return
+	}
 	p := a.collectProfileFromUI()
 	if err := p.Validate(); err != nil {
 		msgBox(a.hwnd, "配置校验失败", err.Error(), mbOK|mbIconWarning)
@@ -587,7 +601,7 @@ func (a *App) handleCommand(wParam, lParam uintptr) {
 				a.updatePlanPreview()
 			}
 		}
-	case idEditSrcPath, idEditThreshNum, idEditSliceNum, idEditParity, idEditCfgHardMax:
+	case idEditSrcPath, idEditThreshNum, idEditSliceNum, idEditParity, idEditTransfers, idEditCfgHardMax:
 		if code == enChange {
 			a.updatePlanPreview()
 		}

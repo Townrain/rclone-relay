@@ -12,7 +12,7 @@ $Root = Split-Path -Parent $PSScriptRoot
 Push-Location $Root
 try {
     if ([string]::IsNullOrWhiteSpace($Version)) {
-        $Version = '0.3.0'
+        $Version = '0.3.1'
         $mk = Join-Path $Root 'Makefile'
         if (Test-Path $mk) {
             $m = Select-String -Path $mk -Pattern '^VERSION\s*\?=\s*(.+)$' | Select-Object -First 1
