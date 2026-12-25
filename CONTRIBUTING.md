@@ -27,6 +27,11 @@ go run scripts/gen-rsrc.go -out cmd/rclone-relay/rsrc_windows_amd64.syso
 - **严禁提交真实密钥与个人配置**：切勿提交真实的 `rclone.conf`、`profiles/*.local.json`、`OpenList/`、真实邮箱/IP/域名或个人路径。
 - **严禁弱化数据完整性不变量**：不得绕过安全删源闸门（`CheckSafeToDelete`）、缺片/尾部截断拦截或校验失败保护。
 
+## 维护：同步上游 rclone 与自动发版
+
+- **GitHub Actions 定时同步**：[.github/workflows/sync-rclone-upstream.yml](.github/workflows/sync-rclone-upstream.yml) 每日 04:00 UTC 检测 `github.com/rclone/rclone@latest`，发现新版本且测试通过后默认提交 PR（`bot/update-rclone`）。如需免审核直接提交并发布 Release，可在仓库 `Settings -> Secrets and variables -> Actions -> Variables` 添加变量 `AUTO_RELEASE_ON_RCLONE_UPDATE = true`。
+- **本地同步打包**：运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\update-rclone.ps1` 即可自动升级 `go.mod` 中的 `rclone`、跑完测试并产出便携包。
+
 ## 许可协议
 
 向本仓库提交的代码贡献默认同意以 [MIT License](LICENSE) 发布。

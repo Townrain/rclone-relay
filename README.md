@@ -32,7 +32,7 @@
 - **纯原生 Windows 桌面小工具**：ComCtl32 v6 现代控件、PerMonitorV2 高分屏 DPI、浅色 / Win11 深色双主题、23 处圆形 `?` 悬停/点击中文说明。
 - **可靠的大文件流式引擎**：自由数字参数化分片（自描述 `.part001ofNNN` 命名，同时拦截中间缺片、尾部缺片与不同分片方案混拼）、带哈希核验的片级断点续传、MD5 / 流式回读双段校验、自动写入含整文件 `file_md5` 的本地回执、安全删源闸门、零临时盘流式还原。
 - **可插拔前置网关**：彻底解耦 OpenList（`none` 直连 / `openlist` / 通用 `http`）。
-- **自动化机器人持续同步最新 rclone 打包**：内置 GitHub Actions 每日巡检机器人 + Dependabot + 本地一键升级脚本。
+- **持续跟进上游 rclone**：每日自动检测上游新版本，Release 均由 CI 自动构建并附带 `SHA256SUMS.txt` 校验和。
 
 ---
 
@@ -40,12 +40,7 @@
 
 ```text
 .
-├── .github/
-│   ├── dependabot.yml                 Go 依赖与 Actions 每周巡检机器人
-│   └── workflows/
-│       ├── ci.yml                     Push / PR 跨平台测试与编译验证
-│       ├── release.yml                打 v* 标签自动编译 Win/Linux/macOS + SHA256SUMS 发布
-│       └── sync-rclone-upstream.yml   每日巡检最新 rclone，自动测试、打包、提 PR 或直发 Release
+├── .github/                           CI / Release / 上游 rclone 同步工作流与 Issue 模板
 ├── cmd/rclone-relay/                  单文件入口（原生 GUI + 拖放启动 + CLI + Windows .syso 资源）
 ├── config/
 │   └── rclone.conf.example            脱敏配置模板（真实 config/rclone.conf 已被 .gitignore 忽略）
@@ -78,7 +73,7 @@
 
 ### 1. 桌面版使用（Windows）
 
-- 直接双击 `bin\RcloneRelay.exe`，或把 `rclone.conf` 与待上传的大文件直接拖到 `RcloneRelay.exe` 图标或窗口里即可使用。
+- 从 [Releases](https://github.com/Townrain/rclone-relay/releases) 下载 `RcloneRelay-*-windows-amd64.exe`（或便携压缩包），直接双击运行，或把 `rclone.conf` 与待上传的大文件直接拖到 `RcloneRelay.exe` 图标或窗口里即可使用。
 - **便携随身最少文件**：
   - 直连 S3 / R2 / SFTP / WebDAV：**仅需 `RcloneRelay.exe` + 您的 `rclone.conf`（共 2 个文件）**；
   - 若经由本地 OpenList 网关中转：再将 `OpenList\` 放同级目录即可。
@@ -107,27 +102,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 -Target al
 
 ---
 
-## 机器人自动更新 rclone 与打包机制
-
-推送到 GitHub 后，内置机器人立即生效：
-
-1. **每日上游 rclone 同步与自动打包机器人**（[.github/workflows/sync-rclone-upstream.yml](.github/workflows/sync-rclone-upstream.yml)）
-   - 每天北京时间 `12:00` 自动比对 `go.mod` 与上游 `github.com/rclone/rclone@latest`；也支持在 GitHub Actions 页面手动一键运行。
-   - 发现新版 rclone 时自动完成：`go get` 升级 → `go mod tidy` → `go vet` + 全量单测与加密/分块 E2E 测试 → 重新编译 Windows GUI/CLI、Linux、macOS 产物并生成 `SHA256SUMS.txt` 上传至 Artifacts。
-   - **默认安全模式**：自动创建/更新 PR（`bot/update-rclone`），合并后即可发版；
-   - **全自动发版模式**：在 GitHub 仓库 `Settings -> Secrets and variables -> Actions -> Variables` 新建变量 `AUTO_RELEASE_ON_RCLONE_UPDATE = true`，机器人将在测试全部通过后自动提交、打标签并直接发布带新版 `RcloneRelay.exe` 的 GitHub Release。
-2. **依赖与 Actions 巡检机器人**（[.github/dependabot.yml](.github/dependabot.yml)）
-   - 每周一自动巡检 Go 依赖与 GitHub Actions 安全更新。
-3. **CI & Release 机器人**（[.github/workflows/ci.yml](.github/workflows/ci.yml)、[.github/workflows/release.yml](.github/workflows/release.yml)）
-   - 每次 Push/PR 自动在 Windows + Linux 双平台测试；推送 `v*` 标签自动构建全平台安装包与校验和并发布 GitHub Release。
-4. **本地一键同步脚本**（[scripts/update-rclone.ps1](scripts/update-rclone.ps1)）
-   - 不依赖 GitHub 也能在本地随时执行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\update-rclone.ps1` 自动检测最新 rclone、跑完测试并产出新版便携包（兼容 Windows PowerShell 5.1 与 PowerShell 7）。
-
----
-
 ## 安全、合规与免责声明
 
-- **密钥隔离**：真实密钥 `config/rclone.conf`、本机 `OpenList/`、`profiles/*.local.json` 与编译产物均已在 [.gitignore](.gitignore) 排除，**切勿提交到公开仓库**。
+- **密钥隔离**：`config/rclone.conf`、`OpenList/`、`profiles/*.local.json` 与编译产物均已在 [.gitignore](.gitignore) 排除，二次开发或提交 PR 时切勿包含真实凭据。
 - **OAuth2 只读内存说明**：为确保公用机零落盘，`rclone.conf` 仅在内存中只读加载，不回写磁盘；若使用 OneDrive 等启用刷新令牌轮换（rotating refresh token）的 OAuth2 远端，退出后内存中的新令牌不会回写覆盖原文件。
 - **使用合规声明**：本工具仅作为开源 [rclone](https://github.com/rclone/rclone) 协议的本地客户端封装，不包含任何账号凭据、逆向接口、破解逻辑或绕过服务商认证/防滥用机制的功能。请确保仅备份与传输您合法拥有的数据，并遵守目标云存储服务商的服务条款（ToS）、共享设备管理规范及当地法律法规。
 - **第三方许可与安全披露**：本项目采用 [MIT License](LICENSE) 开源；内置编译的第三方依赖许可证与署名声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，安全漏洞披露见 [SECURITY.md](SECURITY.md)，架构细节见 [docs/architecture.md](docs/architecture.md)，版本记录见 [CHANGELOG.md](CHANGELOG.md)。
