@@ -30,9 +30,12 @@ jobs:
       - name: Extract versions
         id: meta
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          $tag = "${{ github.event.inputs.tag }}"
-          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          $tag = $env:INPUT_TAG
+          if (-not $tag) { $tag = $env:REF_NAME }
           $ver = $tag.TrimStart('v')
           $rcloneVer = (go list -m -f '{{.Version}}' github.com/rclone/rclone).Trim()
           "version=$ver" >> $env:GITHUB_OUTPUT
@@ -56,8 +59,10 @@ jobs:
         run: go run scripts/gen-rsrc.go -out cmd/rclone-relay/rsrc_windows_amd64.syso
       - name: Build & Package Windows Release
         shell: pwsh
+        env:
+          PKG_VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          $ver = "${{ needs.verify.outputs.version }}"
+          $ver = $env:PKG_VERSION
           ./scripts/build.ps1 -Target windows/amd64 -Version $ver -PackClean
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           Copy-Item bin\RcloneRelay.exe  "release-assets\RcloneRelay-$ver-windows-amd64.exe"
@@ -79,17 +84,19 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Build Linux & macOS archives
+        env:
+          PKG_VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          VER="${{ needs.verify.outputs.version }}"
+          VER="${PKG_VERSION}"
           mkdir -p release-assets stage_linux stage_darwin
 
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.Version=${VER}" -o stage_linux/rclone-relay ./cmd/rclone-relay
-          cp README.md LICENSE stage_linux/
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md stage_linux/
           cp -r profiles config stage_linux/
           tar -czf "release-assets/rclone-relay-${VER}-linux-amd64.tar.gz" -C stage_linux .
 
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.Version=${VER}" -o stage_darwin/rclone-relay ./cmd/rclone-relay
-          cp README.md LICENSE stage_darwin/
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md stage_darwin/
           cp -r profiles config stage_darwin/
           tar -czf "release-assets/rclone-relay-${VER}-darwin-arm64.tar.gz" -C stage_darwin .
       - uses: actions/upload-artifact@v4

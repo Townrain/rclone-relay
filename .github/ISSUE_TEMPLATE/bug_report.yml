@@ -1,0 +1,42 @@
+name: Bug Report
+description: 报告程序缺陷、上传/还原异常或界面问题
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **安全提醒**：请务必脱敏，**切勿粘贴真实的 `rclone.conf`、密码、Token 或私密路径**。
+  - type: input
+    id: version
+    attributes:
+      label: 版本信息
+      description: 运行 `rclone-relay version` 的输出，或下载的 Release 版本号
+      placeholder: "rclone-relay 0.2.0 | rclone v1.76.1 (windows/amd64)"
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: 涉及模块
+      options:
+        - Windows 原生 GUI (RcloneRelay.exe)
+        - CLI 命令行 (rclone-relay)
+        - 分片上传 / 断点续传 / 校验引擎
+        - 流式还原 / 扫描分卷
+        - 内置 rclone 引擎 / 加密配置解锁
+        - 前置网关 (OpenList / HTTP)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      description: 请描述操作步骤、预期结果与实际表现
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志（可选）
+      description: 粘贴底部状态日志或终端输出（请先移除敏感路径或凭据）
+      render: text

@@ -78,6 +78,8 @@ try {
             Copy-Item (Join-Path $Root 'README.md') $stage -Force
             $lic = Join-Path $Root 'LICENSE'
             if (Test-Path $lic) { Copy-Item $lic $stage -Force }
+            $tpn = Join-Path $Root 'THIRD_PARTY_NOTICES.md'
+            if (Test-Path $tpn) { Copy-Item $tpn $stage -Force }
 
             $zip = Join-Path $DistDir ("rclone-relay-$Version-clean.zip")
             if (Test-Path $zip) { Remove-Item $zip -Force }

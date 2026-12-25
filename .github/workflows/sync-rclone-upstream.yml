@@ -61,8 +61,10 @@ jobs:
       - name: Upgrade github.com/rclone/rclone in go.mod
         if: steps.check.outputs.updated == 'true'
         shell: pwsh
+        env:
+          RCLONE_LATEST: ${{ steps.check.outputs.latest }}
         run: |
-          $latest = "${{ steps.check.outputs.latest }}"
+          $latest = $env:RCLONE_LATEST
           go get "github.com/rclone/rclone@$latest"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go mod tidy
@@ -82,8 +84,10 @@ jobs:
         id: build
         if: steps.check.outputs.updated == 'true' || github.event.inputs.force_build == 'true'
         shell: pwsh
+        env:
+          RCLONE_LATEST: ${{ steps.check.outputs.latest }}
         run: |
-          $rcloneVer = "${{ steps.check.outputs.latest }}"
+          $rcloneVer = $env:RCLONE_LATEST
           $dateTag = (Get-Date).ToUniversalTime().ToString("yyyy.MM.dd")
           $baseVer = "0.2.0"
           $mkMatch = Select-String -Path Makefile -Pattern '^VERSION\s*\?=\s*(.+)$' | Select-Object -First 1
@@ -113,13 +117,13 @@ jobs:
           Copy-Item "dist\rclone-relay-$pkgVer-clean.zip" "bot-release\rclone-relay-$pkgVer-windows-amd64-portable.zip"
 
           Copy-Item bin\rclone-relay-linux-amd64 stage_linux\rclone-relay
-          Copy-Item README.md, LICENSE stage_linux\
+          Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.md stage_linux\
           Copy-Item -Recurse profiles, config stage_linux\
           tar -czf "bot-release/rclone-relay-$pkgVer-linux-amd64.tar.gz" -C stage_linux .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Copy-Item bin\rclone-relay-darwin-arm64 stage_darwin\rclone-relay
-          Copy-Item README.md, LICENSE stage_darwin\
+          Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.md stage_darwin\
           Copy-Item -Recurse profiles, config stage_darwin\
           tar -czf "bot-release/rclone-relay-$pkgVer-darwin-arm64.tar.gz" -C stage_darwin .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -155,6 +159,9 @@ jobs:
           commit-message: "chore(deps): upgrade embedded rclone to ${{ steps.check.outputs.latest }}"
           branch: "bot/update-rclone"
           delete-branch: true
+          labels: |
+            rclone-upstream
+            dependencies
           title: "chore(deps): upgrade embedded rclone ${{ steps.check.outputs.current }} -> ${{ steps.check.outputs.latest }}"
           body: |
             ## Automated Embedded rclone Sync Bot
@@ -178,12 +185,15 @@ jobs:
       - name: Commit go.mod/go.sum and tag release
         if: steps.check.outputs.updated == 'true' && (github.event.inputs.auto_publish_release == 'true' || vars.AUTO_RELEASE_ON_RCLONE_UPDATE == 'true')
         shell: pwsh
+        env:
+          RCLONE_LATEST: ${{ steps.check.outputs.latest }}
+          RELEASE_TAG: ${{ steps.build.outputs.release_tag }}
         run: |
           git config user.name  "rclone-relay-bot[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add go.mod go.sum
-          git commit -m "chore(deps): upgrade embedded rclone to ${{ steps.check.outputs.latest }}"
-          git tag -a "${{ steps.build.outputs.release_tag }}" -m "Auto-release with embedded rclone ${{ steps.check.outputs.latest }}"
+          git commit -m "chore(deps): upgrade embedded rclone to $env:RCLONE_LATEST"
+          git tag -a "$env:RELEASE_TAG" -m "Auto-release with embedded rclone $env:RCLONE_LATEST"
           git push origin HEAD --follow-tags
 
       - name: Publish GitHub Release automatically

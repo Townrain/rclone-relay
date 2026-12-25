@@ -1,10 +1,18 @@
 # Rclone Relay
 
+[![Release](https://img.shields.io/github/v/release/Townrain/rclone-relay?style=flat-square&logo=github&color=0f66f0)](https://github.com/Townrain/rclone-relay/releases)
+[![CI](https://github.com/Townrain/rclone-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/Townrain/rclone-relay/actions/workflows/ci.yml)
+[![rclone Sync](https://github.com/Townrain/rclone-relay/actions/workflows/sync-rclone-upstream.yml/badge.svg)](https://github.com/Townrain/rclone-relay/actions/workflows/sync-rclone-upstream.yml)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/Townrain/rclone-relay?style=flat-square&logo=go&color=00ADD8)](go.mod)
+[![Embedded rclone](https://img.shields.io/badge/rclone-v1.76.1_embedded-3B82F6?style=flat-square)](https://github.com/rclone/rclone)
+[![Platform](https://img.shields.io/badge/platform-Windows_GUI_%7C_Win%2FLinux%2FmacOS_CLI-0EA5E9?style=flat-square)](#快速开始)
+[![License: MIT](https://img.shields.io/github/license/Townrain/rclone-relay?style=flat-square&color=16a34a)](LICENSE)
+
 > 单文件内置 `rclone` 的大文件加密流式分卷上传、断点续传、回读校验与零临时盘还原工具（Windows 纯原生桌面版 + 跨平台 CLI）。
 
 ## 前言
 
-- 适合本项目的前置条件：平时自己的终端带宽小/不希望24小时开；希望加密上传文件；大文件种种原因下需要切片上传；能白嫖到高带宽或长时间不关闭的终端设备
+- 适合本项目的前置条件：平时自己的终端带宽小 / 不希望 24 小时开机；希望端到端加密后再上传文件；大文件因网络波动或单文件上限需要切片上传；有条件借助高带宽或长时间在线的辅助设备中转。
 
 ### 适合哪些使用场景？
 
@@ -55,8 +63,11 @@
 │   ├── gen-rsrc.go                    纯 Go 生成 Windows 图标与 PerMonitorV2/ComCtl32 v6 清单
 │   └── update-rclone.ps1              本地一键同步上游最新 rclone 并重新打包
 ├── CHANGELOG.md
+├── CONTRIBUTING.md
 ├── LICENSE
 ├── Makefile
+├── SECURITY.md
+├── THIRD_PARTY_NOTICES.md
 ├── go.mod
 └── go.sum
 ```
@@ -114,8 +125,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 -Target al
 
 ---
 
-## 安全与使用提醒
+## 安全、合规与免责声明
 
-- 真实密钥 `config/rclone.conf`、本机 `OpenList/`、`profiles/*.local.json` 与编译产物均已在 [.gitignore](.gitignore) 排除，**切勿提交到公开仓库**。
-- 为确保公用机零落盘，`rclone.conf` 仅在内存中只读加载，不回写磁盘；若使用 OneDrive 等启用刷新令牌轮换（rotating refresh token）的 OAuth2 远端，退出后内存中的新令牌不会回写覆盖原文件。
-- 架构细节见 [docs/architecture.md](docs/architecture.md)，版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+- **密钥隔离**：真实密钥 `config/rclone.conf`、本机 `OpenList/`、`profiles/*.local.json` 与编译产物均已在 [.gitignore](.gitignore) 排除，**切勿提交到公开仓库**。
+- **OAuth2 只读内存说明**：为确保公用机零落盘，`rclone.conf` 仅在内存中只读加载，不回写磁盘；若使用 OneDrive 等启用刷新令牌轮换（rotating refresh token）的 OAuth2 远端，退出后内存中的新令牌不会回写覆盖原文件。
+- **使用合规声明**：本工具仅作为开源 [rclone](https://github.com/rclone/rclone) 协议的本地客户端封装，不包含任何账号凭据、逆向接口、破解逻辑或绕过服务商认证/防滥用机制的功能。请确保仅备份与传输您合法拥有的数据，并遵守目标云存储服务商的服务条款（ToS）、共享设备管理规范及当地法律法规。
+- **第三方许可与安全披露**：本项目采用 [MIT License](LICENSE) 开源；内置编译的第三方依赖许可证与署名声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，安全漏洞披露见 [SECURITY.md](SECURITY.md)，架构细节见 [docs/architecture.md](docs/architecture.md)，版本记录见 [CHANGELOG.md](CHANGELOG.md)。
