@@ -150,7 +150,7 @@ jobs:
       # Mode 1 (Default safe mode): Open/update a PR with upgraded go.mod + go.sum
       - name: Create or update PR for embedded rclone upgrade
         if: steps.check.outputs.updated == 'true' && github.event.inputs.auto_publish_release != 'true' && vars.AUTO_RELEASE_ON_RCLONE_UPDATE != 'true'
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@v8
         with:
           commit-message: "chore(deps): upgrade embedded rclone to ${{ steps.check.outputs.latest }}"
           branch: "bot/update-rclone"
