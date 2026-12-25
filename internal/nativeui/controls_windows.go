@@ -164,10 +164,19 @@ func (a *App) createControls() {
 		"仅在直传模式下生效（范围 1~32），控制并发传输流数。\r\n流式分卷模式按片顺序推送以保证稳定性；弱 WebDAV 或高延迟线路建议保持 2~4。")
 	a.editTransfers = a.addEdit(idEditTransfers, 0, "3", 0)
 
+	a.lblParity = a.addLabel("纠删冗余片", 0, false)
+	a.hlpParity = a.addHelpBadge(idHelpParity, 0, "Reed-Solomon 纠删自愈冗余片（0 关闭）",
+		"仅分片模式下生效（0~32）。设为 P 后，除原样上传 K 个数据分片外（不破坏零锁定，仍可用 cat/copy 拼回），\r\n还会零临时盘流式生成 P 个 RS 校验片与 2 KB 清单。云端丢失或静默损坏任意 <= P 片时，还原可自动无损自愈！")
+	a.editParity = a.addEdit(idEditParity, 0, "0", 0)
+
 	a.lblVerify = a.addLabel("校验档位", 0, false)
-	a.hlpVerify = a.addHelpBadge(idHelpVerify, 0, "两段式校验档位说明",
-		"· 完整校验（推荐）：优先核对云端 MD5；若云端（如 crypt/WebDAV）不返回 MD5，则自动流式回读云端内容重新计算 MD5，彻底杜绝静默丢数据。\r\n· 快速校验：仅核对云端字节大小，省下载流量但不校验内容完整性。\r\n· 不校验：跳过校验，仅适合临时调试。")
-	a.cmbVerify = a.addCombo(idCmbVerifyMode, 0, "完整校验（MD5 / 流式回读）", "快速校验（仅核对大小）", "不校验（仅测试）")
+	a.hlpVerify = a.addHelpBadge(idHelpVerify, 0, "四档校验说明（含限流网盘专用抽检）",
+		"· 完整校验：优先核对远端 MD5；若无原生 MD5（如 crypt/WebDAV），则流式全量回读核对 SHA-256。\r\n· 抽检校验（省流量推荐）：精确探测大小 + 利用 HTTP Range 只回读首尾各 1 MiB 及随机 2 处 1 MiB（共约 4 MiB），省 99.9% 下行流量。\r\n· 快速校验：直接探测云端单对象大小（绕过目录缓存）。\r\n· 不校验：跳过校验，仅适合调试。")
+	a.cmbVerify = a.addCombo(idCmbVerifyMode, 0,
+		"完整校验（MD5 / 流式全量回读）",
+		"抽检校验（首尾+随机 Range，省流量）",
+		"快速校验（精确探测对象大小）",
+		"不校验（仅测试）")
 
 	a.chkResume = a.addCheck(idChkResume, "启用片级断点续传", 0, false, false)
 	a.hlpResume = a.addHelpBadge(idHelpResume, 0, "片级断点续传说明",
@@ -207,10 +216,10 @@ func (a *App) createControls() {
 	a.editRsOut = a.addEdit(idEditRestoreOut, 1, `例如 D:\restore\archive.tar`, 0)
 	a.btnBrowseOut = a.addOwnerButton(idBtnBrowseOut, "选择位置…", 1, btnSecondary)
 
-	a.lblRsMD5 = a.addLabel("期望完整 MD5（可选）", 1, false)
-	a.hlpRsMD5 = a.addHelpBadge(idHelpRsMD5, 1, "期望完整 MD5 核验",
-		"可填入上传完成后保存在 logs/receipts/<原文件名>.receipt.json 中 file_md5 字段的 32 位完整 MD5。\r\n填写后还原过程边写边算哈希，与期望值完全一致才生效，否则报错拦截；留空也会计算并显示最终 MD5。")
-	a.editRsMD5 = a.addEdit(idEditRestoreMD5, 1, "32 位十六进制 MD5（留空仅计算并展示）", 0)
+	a.lblRsMD5 = a.addLabel("期望 MD5 / SHA-256（可选）", 1, false)
+	a.hlpRsMD5 = a.addHelpBadge(idHelpRsMD5, 1, "期望完整性校验（MD5 / SHA-256）",
+		"可填入回执（logs/receipts/*.receipt.json）中的 32 位 MD5 或 64 位 SHA-256，程序会自动识别长度。\r\n若云端目录中存在 .relay.json 清单，留空也会自动按清单核验每片及整文件 SHA-256，发现缺片或坏片自动触发 RS 纠删自愈。")
+	a.editRsMD5 = a.addEdit(idEditRestoreMD5, 1, "32 位 MD5 或 64 位 SHA-256（留空自动核验清单）", 0)
 
 	a.btnStartRestore = a.addOwnerButton(idBtnStartRestore, "开始流式还原", 1, btnPrimary)
 	a.btnCancelRestore = a.addOwnerButton(idBtnCancelRestore, "取消还原", 1, btnDanger)
@@ -441,12 +450,15 @@ func (a *App) applyProfileToUI(p config.Profile) {
 		transfers = 3
 	}
 	setWindowText(a.editTransfers, strconv.Itoa(transfers))
+	setWindowText(a.editParity, strconv.Itoa(maxInt(0, p.Transfer.ParityShards)))
 
 	switch p.Transfer.VerifyMode {
-	case "quick":
+	case "sample":
 		comboSetSel(a.cmbVerify, 1)
-	case "none":
+	case "quick":
 		comboSetSel(a.cmbVerify, 2)
+	case "none":
+		comboSetSel(a.cmbVerify, 3)
 	default:
 		comboSetSel(a.cmbVerify, 0)
 	}
@@ -529,8 +541,10 @@ func (a *App) collectProfileFromUI() config.Profile {
 	verify := "full"
 	switch comboGetSel(a.cmbVerify) {
 	case 1:
-		verify = "quick"
+		verify = "sample"
 	case 2:
+		verify = "quick"
+	case 3:
 		verify = "none"
 	}
 
@@ -543,6 +557,7 @@ func (a *App) collectProfileFromUI() config.Profile {
 		p.Transfer.HardMaxSlice = "0"
 	}
 	p.Transfer.VerifyMode = verify
+	p.Transfer.ParityShards = parseIntOr(getWindowText(a.editParity), 0, 0, 32)
 	p.Transfer.Resume = checkGet(a.chkResume)
 	p.Transfer.DeleteLocal = checkGet(a.chkDeleteLocal)
 	p.Transfer.Transfers = parseIntOr(getWindowText(a.editTransfers), 3, 1, 32)
@@ -583,6 +598,7 @@ func (a *App) syncSliceInputs() {
 	enableWin(a.cmbThresh, !active && isAuto)
 	enableWin(a.editSlice, !active && !isNever)
 	enableWin(a.cmbSlice, !active && !isNever)
+	enableWin(a.editParity, !active && !isNever)
 	enableWin(a.btnStartUpload, !active)
 	enableWin(a.btnStartRestore, !active)
 	enableWin(a.btnCancelUpload, active)
@@ -623,7 +639,11 @@ func (a *App) updatePlanPreview() {
 	}
 	if pl.UseSlice {
 		a.accentLbls[a.lblPlanPreview] = a.res.pal.Accent
-		setWindowText(a.lblPlanPreview, fmt.Sprintf("文件大小 %s  ｜  %s（共 %d 片）", config.FormatBytes(pl.TotalBytes), pl.Reason, pl.PartCount))
+		summary := fmt.Sprintf("共 %d 片", pl.PartCount)
+		if pl.ParityShards > 0 {
+			summary = fmt.Sprintf("共 %d 数据片 + %d RS 校验片", pl.PartCount, pl.ParityShards)
+		}
+		setWindowText(a.lblPlanPreview, fmt.Sprintf("文件大小 %s  ｜  %s（%s）", config.FormatBytes(pl.TotalBytes), pl.Reason, summary))
 	} else {
 		a.accentLbls[a.lblPlanPreview] = a.res.pal.Success
 		setWindowText(a.lblPlanPreview, fmt.Sprintf("文件大小 %s  ｜  %s", config.FormatBytes(pl.TotalBytes), pl.Reason))

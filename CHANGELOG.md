@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-25
+
+### Added
+- **Optional Systematic Reed-Solomon Erasure Coding & Self-Healing (`-parity` / GUI 纠删冗余片)**: Stream-generates `P` parity shards (`<FileName>.parityNNNofPPP.rs`, zero temp disk, `< 1 MiB` RAM via `klauspost/reedsolomon`) while keeping the `K` data slices 100% untouched (preserving zero format lock-in). During `Restore`, if up to `P` data slices are missing or silently corrupted in place, Rclone Relay automatically detects bad shards via per-shard SHA-256 and losslessly reconstructs the file in a single zero-temp-disk streaming pass.
+- **Remote Plain-JSON Manifest (`<FileName>.relay.json`, ~2 KB)**: Enables cross-machine hash-verified resume, automatic per-slice & whole-file SHA-256 verification on restore, and self-healing metadata without introducing proprietary archive lock-in.
+- **Range-Sampling Verification (`-verify sample`)**: Checks exact remote object size via direct `StatRemote` (`NewObject`, bypassing OpenList directory list caches) plus byte-for-byte comparison of Head + Tail + 2 crypto-random interior 1 MiB Range windows (~4 MiB per slice) — cutting download verification bandwidth by >99.9% on rate-limited consumer clouds.
+- **Single-Pass Dual Hashing (`MD5 + SHA-256`)**: Computes both MD5 and SHA-256 in a single streaming pass with retry-safe state checkpointing; Restore accepts either 32-hex MD5 or 64-hex SHA-256.
+
+### Changed
+- **Simplified Default Templates**: Removed redundant `chunker` layering from `config/rclone.conf.example` and `profiles/openlist-gateway.example.json` (now recommending direct `crypt -> webdav`, avoiding `chunker` orphan chunks and filename truncation while retaining built-in compatibility).
+- **Cache-Safe Quick Verification**: `quick` verification now probes individual remote objects directly via `StatRemote` instead of listing the entire directory.
+- **Documentation**: Added zero-lock-in standalone emergency restore commands (`rclone copy` + `copy /b` / `cat`) and explicit non-goals guidance in `README.md`.
+
 ## [0.2.1] - 2026-12-25
 
 ### Added

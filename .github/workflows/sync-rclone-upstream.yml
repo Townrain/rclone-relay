@@ -89,7 +89,7 @@ jobs:
         run: |
           $rcloneVer = $env:RCLONE_LATEST
           $dateTag = (Get-Date).ToUniversalTime().ToString("yyyy.MM.dd")
-          $baseVer = "0.2.1"
+          $baseVer = "0.3.0"
           $mkMatch = Select-String -Path Makefile -Pattern '^VERSION\s*\?=\s*(.+)$' | Select-Object -First 1
           if ($mkMatch -and $mkMatch.Matches.Count -gt 0) {
             $baseVer = $mkMatch.Matches[0].Groups[1].Value.Trim()

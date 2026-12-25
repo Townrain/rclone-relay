@@ -301,13 +301,22 @@ func (a *App) onScanRestore() {
 				if g.ExpectedCount > 0 {
 					countStr = fmt.Sprintf("%d/%d", g.Count, g.ExpectedCount)
 				}
+				if g.ParityCount > 0 {
+					countStr += fmt.Sprintf("+%dRS", g.ParityCount)
+				}
 				status := "完整"
 				if len(g.MixedTotals) > 0 {
 					status = fmt.Sprintf("方案冲突 %v", g.MixedTotals)
+				} else if !g.Complete && g.HealPossible {
+					status = fmt.Sprintf("可 RS 自愈（缺片 %v，含 %d 校验片）", g.MissingParts, g.ParityCount)
 				} else if !g.Complete {
 					status = fmt.Sprintf("缺片 %v / 重复 %v", g.MissingParts, g.DupParts)
 				} else if g.LegacyFormat {
-					status = "完整（旧格式，建议核验 MD5）"
+					status = "完整（旧格式，建议核验哈希）"
+				} else if g.HasManifest && g.ParityCount > 0 {
+					status = fmt.Sprintf("完整（含 %d RS 纠删片 + 清单）", g.ParityCount)
+				} else if g.HasManifest {
+					status = "完整（含 SHA-256 清单）"
 				}
 				lvAddRow(a.lvRestore, int32(i), g.SuggestedName, countStr, config.FormatBytes(g.TotalBytes), status)
 			}
@@ -578,7 +587,7 @@ func (a *App) handleCommand(wParam, lParam uintptr) {
 				a.updatePlanPreview()
 			}
 		}
-	case idEditSrcPath, idEditThreshNum, idEditSliceNum, idEditCfgHardMax:
+	case idEditSrcPath, idEditThreshNum, idEditSliceNum, idEditParity, idEditCfgHardMax:
 		if code == enChange {
 			a.updatePlanPreview()
 		}

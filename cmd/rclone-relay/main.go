@@ -23,7 +23,7 @@ import (
 	"rclone-relay/internal/rclone"
 )
 
-var Version = "0.2.1-dev"
+var Version = "0.3.0-dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -282,9 +282,10 @@ func cmdUpload(args []string) error {
 	sliceThresh := fs.String("slice-threshold", "", "自动分片阈值（如 8G、0 表示关闭）")
 	sliceSize := fs.String("slice-size", "", "每片大小（如 7G、512M）")
 	hardMax := fs.String("hard-max", "", "分片硬上限（如 8G、0 表示不限）")
+	parity := fs.Int("parity", -1, "RS 纠删冗余片数（0 关闭，1..32，可容忍丢/坏 N 片）")
 	bwlimit := fs.String("bwlimit", "", "带宽限速（如 20M、500K、0 不限速）")
 	transfers := fs.Int("transfers", 0, "直传模式并发数 (1..32)")
-	verify := fs.String("verify", "", "校验档位: full | quick | none")
+	verify := fs.String("verify", "", "校验档位: full | sample | quick | none")
 	resume := fs.String("resume", "", "是否启用分片断点续传: true | false")
 	deleteLocal := fs.Bool("delete-local", false, "校验全部通过后删除本地源文件（必经安全闸门）")
 	autoStartGw := fs.Bool("start-gateway", false, "若预设启用了网关且离线，尝试自动启动")
@@ -317,6 +318,9 @@ func cmdUpload(args []string) error {
 	}
 	if *hardMax != "" {
 		prof.Transfer.HardMaxSlice = *hardMax
+	}
+	if *parity >= 0 {
+		prof.Transfer.ParityShards = *parity
 	}
 	if *bwlimit != "" {
 		prof.Transfer.BandwidthLimit = *bwlimit
@@ -400,10 +404,13 @@ func cmdUpload(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("完成: mode=%s parts=%d skipped=%d deletedLocal=%v elapsed=%s\n",
-		res.Mode, res.PartCount, res.SkippedParts, res.DeletedLocal, res.Elapsed.Round(time.Millisecond))
+	fmt.Printf("完成: mode=%s parts=%d parity=%d skipped=%d deletedLocal=%v elapsed=%s\n",
+		res.Mode, res.PartCount, res.ParityCount, res.SkippedParts, res.DeletedLocal, res.Elapsed.Round(time.Millisecond))
 	if res.MD5 != "" {
-		fmt.Printf("完整 MD5: %s\n", res.MD5)
+		fmt.Printf("完整 MD5   : %s\n", res.MD5)
+	}
+	if res.SHA256 != "" {
+		fmt.Printf("完整 SHA256: %s\n", res.SHA256)
 	}
 	if res.ReceiptPath != "" {
 		fmt.Printf("回执: %s\n", res.ReceiptPath)
@@ -418,7 +425,8 @@ func cmdRestore(args []string) error {
 	remoteDir := fs.String("remote-dir", "", "云端分卷目录（如 mychunk:backups）")
 	baseName := fs.String("base", "", "原文件名或基名（如 archive.tar 或 archive，单组可留空）")
 	outPath := fs.String("out", "", "本地输出路径（必填）")
-	expectedMD5 := fs.String("expected-md5", "", "期望完整 MD5（可选）")
+	expectedMD5 := fs.String("expected-md5", "", "期望完整校验值（支持 32 位 MD5 或 64 位 SHA-256，可选）")
+	expectedHash := fs.String("expected-hash", "", "期望完整校验值别名（支持 32 位 MD5 或 64 位 SHA-256，可选）")
 	bwlimit := fs.String("bwlimit", "", "下载限速（如 20M、0 不限速）")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -455,13 +463,17 @@ func cmdRestore(args []string) error {
 	ctx, cancel := sigContext()
 	defer cancel()
 
+	expHash := strings.TrimSpace(*expectedHash)
+	if expHash == "" {
+		expHash = strings.TrimSpace(*expectedMD5)
+	}
 	var lastPrint time.Time
 	res, err := engine.Restore(ctx, client, engine.RestoreRequest{
 		TaskID:      fmt.Sprintf("cli-rs-%d", time.Now().Unix()),
 		RemoteDir:   target,
 		BaseName:    *baseName,
 		OutputPath:  *outPath,
-		ExpectedMD5: *expectedMD5,
+		ExpectedMD5: expHash,
 		StallSec:    prof.Transfer.StallSeconds,
 	}, func(snap engine.ProgressSnapshot) {
 		if !snap.Active || time.Since(lastPrint) >= time.Second {
@@ -475,8 +487,12 @@ func cmdRestore(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("还原完成: %s (%s, %d 片)\n完整 MD5: %s\n耗时: %s\n",
-		res.OutputPath, config.FormatBytes(res.TotalBytes), res.PartCount, res.MD5, res.Elapsed.Round(time.Millisecond))
+	fmt.Printf("还原完成: %s (%s, %d 片)\n", res.OutputPath, config.FormatBytes(res.TotalBytes), res.PartCount)
+	if res.Healed {
+		fmt.Printf("RS 自愈 : 已无损重建缺失/损坏分片 %v\n", res.HealedParts)
+	}
+	fmt.Printf("完整 MD5   : %s\n完整 SHA256: %s\n耗时: %s\n",
+		res.MD5, res.SHA256, res.Elapsed.Round(time.Millisecond))
 	return nil
 }
 
@@ -532,15 +548,24 @@ func cmdList(args []string) error {
 		if g.ExpectedCount > 0 {
 			countStr = fmt.Sprintf("%d/%d", g.Count, g.ExpectedCount)
 		}
+		if g.ParityCount > 0 {
+			countStr += fmt.Sprintf("+%dRS", g.ParityCount)
+		}
 		status := "完整"
 		if len(g.MixedTotals) > 0 {
 			status = fmt.Sprintf("分片方案冲突:%v", g.MixedTotals)
+		} else if !g.Complete && g.HealPossible {
+			status = fmt.Sprintf("可 RS 自愈（缺片:%v，含 %d 校验片）", g.MissingParts, g.ParityCount)
 		} else if !g.Complete {
 			status = fmt.Sprintf("缺片:%v 重复:%v", g.MissingParts, g.DupParts)
 		} else if g.LegacyFormat {
 			status = "完整（旧格式，无总片数标记）"
+		} else if g.HasManifest && g.ParityCount > 0 {
+			status = fmt.Sprintf("完整（含 %d RS 纠删片 + 清单）", g.ParityCount)
+		} else if g.HasManifest {
+			status = "完整（含校验清单）"
 		}
-		fmt.Printf("  · %-32s %7s 片  %10s  [%s]\n", g.SuggestedName, countStr, config.FormatBytes(g.TotalBytes), status)
+		fmt.Printf("  · %-32s %11s 片  %10s  [%s]\n", g.SuggestedName, countStr, config.FormatBytes(g.TotalBytes), status)
 	}
 	return nil
 }

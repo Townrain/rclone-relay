@@ -64,12 +64,16 @@ func phaseLabel(phase string) string {
 		return "直传中"
 	case "slice":
 		return "分片上传中"
+	case "parity":
+		return "生成纠删片中"
 	case "verify":
 		return "校验中"
 	case "delete":
 		return "清理本地中"
 	case "restore":
 		return "流式还原中"
+	case "heal":
+		return "纠删自愈中"
 	case "done":
 		return "已完成"
 	case "failed":

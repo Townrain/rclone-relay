@@ -4,7 +4,7 @@
 param(
     [ValidateSet('windows/amd64', 'linux/amd64', 'darwin/arm64', 'all')]
     [string]$Target = 'windows/amd64',
-    [string]$Version = '0.2.1',
+    [string]$Version = '0.3.0',
     [switch]$RunTests,
     [switch]$PackClean,
     [switch]$PackWithOpenList,

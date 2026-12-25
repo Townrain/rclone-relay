@@ -332,6 +332,100 @@ func (c *Client) RcatStream(ctx context.Context, remoteFile string, r io.Reader,
 	return err
 }
 
+// StatRemote inspects a single remote object directly via NewObject (bypassing directory listing caches).
+func (c *Client) StatRemote(ctx context.Context, remoteFile string) (int64, error) {
+	rctx, err := c.withContext(ctx)
+	if err != nil {
+		return 0, err
+	}
+	dir, name := splitRemoteFile(remoteFile)
+	f, err := rclonefs.NewFs(rctx, dir)
+	if err != nil {
+		return 0, fmt.Errorf("打开远端失败 (%s): %w", dir, err)
+	}
+	obj, err := f.NewObject(rctx, name)
+	if err != nil {
+		return 0, err
+	}
+	return obj.Size(), nil
+}
+
+// ReadRemoteRange reads exact [offset, offset+length) bytes from a remote object using native Range seek.
+// Works transparently through rclone crypt (64 KiB block seek), WebDAV, S3, SFTP, local, etc.
+func (c *Client) ReadRemoteRange(ctx context.Context, remoteFile string, offset, length int64) ([]byte, error) {
+	if offset < 0 || length < 0 {
+		return nil, fmt.Errorf("无效的区间读取参数: offset=%d length=%d", offset, length)
+	}
+	if length == 0 {
+		return nil, nil
+	}
+	rctx, err := c.withContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dir, name := splitRemoteFile(remoteFile)
+	f, err := rclonefs.NewFs(rctx, dir)
+	if err != nil {
+		return nil, fmt.Errorf("打开远端失败 (%s): %w", dir, err)
+	}
+	obj, err := f.NewObject(rctx, name)
+	if err != nil {
+		return nil, fmt.Errorf("查找远端文件失败 (%s): %w", remoteFile, err)
+	}
+	if offset+length > obj.Size() {
+		return nil, fmt.Errorf("远端文件大小不足（需读取至 %d，实有 %d）", offset+length, obj.Size())
+	}
+	rc, err := obj.Open(rctx, &rclonefs.RangeOption{Start: offset, End: offset + length - 1})
+	if err != nil {
+		return nil, fmt.Errorf("打开远端区间流失败 (%s [%d..%d]): %w", remoteFile, offset, offset+length-1, err)
+	}
+	defer rc.Close()
+
+	limited := &bwLimitedReader{rc: rc}
+	buf := make([]byte, length)
+	if _, err := io.ReadFull(limited, buf); err != nil {
+		return nil, fmt.Errorf("读取远端区间失败 (%s [%d+%d]): %w", remoteFile, offset, length, err)
+	}
+	return buf, nil
+}
+
+// ReadRemoteBytes reads a small remote file (such as a .relay.json manifest) into memory, capped at maxBytes.
+func (c *Client) ReadRemoteBytes(ctx context.Context, remoteFile string, maxBytes int64) ([]byte, error) {
+	rctx, err := c.withContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dir, name := splitRemoteFile(remoteFile)
+	f, err := rclonefs.NewFs(rctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	obj, err := f.NewObject(rctx, name)
+	if err != nil {
+		if errors.Is(err, rclonefs.ErrorObjectNotFound) || errors.Is(err, rclonefs.ErrorDirNotFound) {
+			return nil, os.ErrNotExist
+		}
+		return nil, err
+	}
+	if maxBytes > 0 && obj.Size() > maxBytes {
+		return nil, fmt.Errorf("远端清单体积超出限制 (%d > %d)", obj.Size(), maxBytes)
+	}
+	rc, err := operations.NewReOpen(rctx, obj, c.LowLevelRetries)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	if maxBytes > 0 {
+		return io.ReadAll(io.LimitReader(rc, maxBytes+1))
+	}
+	return io.ReadAll(rc)
+}
+
+// WriteRemoteBytes uploads a small byte buffer (such as a .relay.json manifest) directly to remoteFile.
+func (c *Client) WriteRemoteBytes(ctx context.Context, remoteFile string, data []byte) error {
+	return c.RcatStream(ctx, remoteFile, bytes.NewReader(data), int64(len(data)), time.Now())
+}
+
 // OpenRemote opens a resilient auto-reopening stream for a remote file (zero temp disk).
 func (c *Client) OpenRemote(ctx context.Context, remoteFile string) (io.ReadCloser, error) {
 	rctx, err := c.withContext(ctx)

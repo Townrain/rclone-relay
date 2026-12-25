@@ -3,6 +3,7 @@ module rclone-relay
 go 1.26.0
 
 require (
+	github.com/klauspost/reedsolomon v1.15.0
 	github.com/rclone/rclone v1.76.1
 	golang.org/x/term v0.49.0
 )
@@ -79,7 +80,7 @@ require (
 	github.com/jlaffaye/ftp v0.2.5-0.20261123020948-2ec04ba41be0 // indirect
 	github.com/jzelinskie/whirlpool v0.0.0-20201016144138-0675e54bb004 // indirect
 	github.com/klauspost/compress v1.20.3 // indirect
-	github.com/klauspost/cpuid/v2 v2.4.0 // indirect
+	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/kr/fs v0.1.0 // indirect
 	github.com/kr/text v0.2.0 // indirect
 	github.com/lanrat/extsort v1.5.0 // indirect

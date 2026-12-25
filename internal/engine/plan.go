@@ -10,7 +10,7 @@ import (
 	"rclone-relay/internal/config"
 )
 
-// SlicePart describes one contiguous byte slice of a source file.
+// SlicePart describes one contiguous byte slice of a source file (or a Reed-Solomon parity shard).
 type SlicePart struct {
 	Index  int    `json:"index"`
 	Name   string `json:"name"`
@@ -18,7 +18,7 @@ type SlicePart struct {
 	Length int64  `json:"length"`
 }
 
-// SlicePlan is the deterministic, pure-function plan for direct vs sliced upload.
+// SlicePlan is the deterministic, pure-function plan for direct vs sliced upload (with optional RS parity).
 type SlicePlan struct {
 	SourcePath     string      `json:"source_path"`
 	FileName       string      `json:"file_name"`
@@ -31,11 +31,14 @@ type SlicePlan struct {
 	SliceSize      int64       `json:"slice_size"`
 	HardMaxSlice   int64       `json:"hard_max_slice"`
 	PartCount      int         `json:"part_count"`
+	ParityShards   int         `json:"parity_shards,omitempty"`
 	Reason         string      `json:"reason"`
 	Parts          []SlicePart `json:"parts,omitempty"`
+	ParityParts    []SlicePart `json:"parity_parts,omitempty"`
 }
 
-// BuildSlicePlan dynamically decides direct vs sliced transfer and generates exact slice offsets.
+// BuildSlicePlan dynamically decides direct vs sliced transfer and generates exact slice offsets
+// plus optional systematic Reed-Solomon parity shard metadata.
 // All thresholds and sizes come strictly from cfg — nothing is hardcoded.
 func BuildSlicePlan(sourcePath string, totalBytes int64, cfg config.TransferConfig) (SlicePlan, error) {
 	if totalBytes < 0 {
@@ -57,6 +60,9 @@ func BuildSlicePlan(sourcePath string, totalBytes int64, cfg config.TransferConf
 	hardMax, err := config.ParseByteSize(cfg.HardMaxSlice)
 	if err != nil {
 		return SlicePlan{}, fmt.Errorf("分片硬上限无效: %w", err)
+	}
+	if cfg.ParityShards < 0 || cfg.ParityShards > 32 {
+		return SlicePlan{}, fmt.Errorf("纠删冗余片数应在 0..32 之间，当前为 %d", cfg.ParityShards)
 	}
 
 	fileName := filepath.Base(sourcePath)
@@ -141,5 +147,26 @@ func BuildSlicePlan(sourcePath string, totalBytes int64, cfg config.TransferConf
 	}
 	plan.PartCount = len(parts)
 	plan.Parts = parts
+
+	if cfg.ParityShards > 0 && totalBytes > 0 {
+		if n+cfg.ParityShards > 256 {
+			return SlicePlan{}, fmt.Errorf("启用纠删冗余时，数据片(%d) + 校验片(%d) 不能超过 256，请调大分片大小或减少冗余片数", n, cfg.ParityShards)
+		}
+		// Parity shard size equals the actual max data shard length (equals sliceSize when n > 1, or totalBytes when n == 1).
+		parityLen := parts[0].Length
+		pWidth := 3
+		parityParts := make([]SlicePart, 0, cfg.ParityShards)
+		for p := 1; p <= cfg.ParityShards; p++ {
+			parityParts = append(parityParts, SlicePart{
+				Index:  p,
+				Name:   fmt.Sprintf("%s.parity%0*dof%0*d.rs", fileName, pWidth, p, pWidth, cfg.ParityShards),
+				Offset: 0,
+				Length: parityLen,
+			})
+		}
+		plan.ParityShards = cfg.ParityShards
+		plan.ParityParts = parityParts
+		plan.Reason += fmt.Sprintf("（含 %d 个 RS 纠删冗余片，可容忍任意 %d 片丢失或损坏）", cfg.ParityShards, cfg.ParityShards)
+	}
 	return plan, nil
 }

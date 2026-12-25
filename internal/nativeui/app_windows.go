@@ -65,6 +65,7 @@ const (
 	idEditBwNum
 	idCmbBwUnit
 	idEditTransfers
+	idEditParity
 	idCmbVerifyMode
 	idChkResume
 	idChkDeleteLocal
@@ -124,6 +125,7 @@ const (
 	idHelpSliceSz
 	idHelpBw
 	idHelpTransfers
+	idHelpParity
 	idHelpVerify
 	idHelpResume
 	idHelpDeleteLocal
@@ -187,7 +189,7 @@ type App struct {
 	// Circular (?) help badge HWNDs
 	hlpPreset, hlpSrc, hlpRemote, hlpRemotePath         uintptr
 	hlpSliceMode, hlpThresh, hlpSliceSz, hlpBw          uintptr
-	hlpTransfers, hlpVerify, hlpResume, hlpDeleteLocal  uintptr
+	hlpTransfers, hlpParity, hlpVerify, hlpResume, hlpDeleteLocal uintptr
 	hlpRsScan, hlpRsBase, hlpRsMD5, hlpRsOut            uintptr
 	hlpDoctor, hlpCleanup                               uintptr
 	hlpCfgConf, hlpCfgHardMax, hlpCfgChunk, hlpCfgRetry uintptr
@@ -216,6 +218,7 @@ type App struct {
 	lblSliceSz, editSlice, cmbSlice  uintptr
 	lblBw, editBw, cmbBw             uintptr
 	lblTransfers, editTransfers      uintptr
+	lblParity, editParity            uintptr
 	lblVerify, cmbVerify             uintptr
 	chkResume, chkDeleteLocal        uintptr
 	btnStartUpload, btnCancelUpload  uintptr

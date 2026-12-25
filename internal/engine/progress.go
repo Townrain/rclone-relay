@@ -31,6 +31,7 @@ type ProgressSnapshot struct {
 	Message       string    `json:"message"`
 	Error         string    `json:"error,omitempty"`
 	MD5           string    `json:"md5,omitempty"`
+	SHA256        string    `json:"sha256,omitempty"`
 	ReceiptPath   string    `json:"receipt_path,omitempty"`
 	StartedAt     time.Time `json:"started_at,omitempty"`
 	UpdatedAt     time.Time `json:"updated_at"`

@@ -29,15 +29,16 @@ type RcloneConfig struct {
 }
 
 type TransferConfig struct {
-	SliceMode       string `json:"slice_mode"`       // auto | always | never
-	SliceThreshold  string `json:"slice_threshold"`  // e.g. "8G", "0" = disabled in auto mode
-	SliceSize       string `json:"slice_size"`       // e.g. "7G", "512M"
-	HardMaxSlice    string `json:"hard_max_slice"`   // e.g. "8G", "0" = no upper cap
+	SliceMode       string `json:"slice_mode"`              // auto | always | never
+	SliceThreshold  string `json:"slice_threshold"`         // e.g. "8G", "0" = disabled in auto mode
+	SliceSize       string `json:"slice_size"`              // e.g. "7G", "512M"
+	HardMaxSlice    string `json:"hard_max_slice"`          // e.g. "8G", "0" = no upper cap
+	ParityShards    int    `json:"parity_shards,omitempty"` // 0 = disabled, 1..32 = systematic Reed-Solomon parity slices
 	Resume          bool   `json:"resume"`
-	VerifyMode      string `json:"verify_mode"`      // full | quick | none
+	VerifyMode      string `json:"verify_mode"`             // full | sample | quick | none
 	DeleteLocal     bool   `json:"delete_local"`
 	Transfers       int    `json:"transfers"`
-	BandwidthLimit  string `json:"bwlimit"`          // e.g. "20M", "0" = unlimited
+	BandwidthLimit  string `json:"bwlimit"`                 // e.g. "20M", "0" = unlimited
 	Retries         int    `json:"retries"`
 	LowLevelRetries int    `json:"low_level_retries"`
 	TimeoutSec      int    `json:"timeout_sec"`
@@ -181,9 +182,15 @@ func (p *Profile) Validate() error {
 		p.Transfer.VerifyMode = "full"
 	}
 	switch p.Transfer.VerifyMode {
-	case "full", "quick", "none":
+	case "full", "sample", "quick", "none":
 	default:
-		return fmt.Errorf("无效的校验档位: %q（可选: full / quick / none）", p.Transfer.VerifyMode)
+		return fmt.Errorf("无效的校验档位: %q（可选: full / sample / quick / none）", p.Transfer.VerifyMode)
+	}
+	if p.Transfer.ParityShards < 0 {
+		p.Transfer.ParityShards = 0
+	}
+	if p.Transfer.ParityShards > 32 {
+		return fmt.Errorf("纠删冗余片数 parity_shards 应在 0..32 之间，当前为 %d", p.Transfer.ParityShards)
 	}
 
 	thresh, err := ParseByteSize(p.Transfer.SliceThreshold)

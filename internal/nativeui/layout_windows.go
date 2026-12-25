@@ -169,13 +169,18 @@ func (a *App) relayout() {
 		moveWin(a.cmbBw, x3+col3W-unitW, y, unitW, cmbDrop)
 		y += ctrlH + s(10)
 
-		// Row 7: Transfers (?) + Verify mode (?)
-		trW := s(126)
+		// Row 7: Transfers (?) + RS Parity (?) + Verify mode (?)
+		trW := s(112)
+		parW := s(116)
 		a.placeLabelWithHelp(a.lblTransfers, a.hlpTransfers, inX, y, trW, lblH)
-		a.placeLabelWithHelp(a.lblVerify, a.hlpVerify, inX+trW+gap, y, inW-trW-gap, lblH)
+		a.placeLabelWithHelp(a.lblParity, a.hlpParity, inX+trW+gap, y, parW, lblH)
+		vX := inX + trW + parW + 2*gap
+		vW := inW - trW - parW - 2*gap
+		a.placeLabelWithHelp(a.lblVerify, a.hlpVerify, vX, y, vW, lblH)
 		y += lblH + s(3)
 		moveWin(a.editTransfers, inX, y, trW, ctrlH)
-		moveWin(a.cmbVerify, inX+trW+gap, y, inW-trW-gap, cmbDrop)
+		moveWin(a.editParity, inX+trW+gap, y, parW, ctrlH)
+		moveWin(a.cmbVerify, vX, y, vW, cmbDrop)
 		y += ctrlH + s(10)
 
 		// Row 8: Checkboxes with (?) badges (2 columns)

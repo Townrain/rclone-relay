@@ -37,7 +37,7 @@ Unmodified upstream source code for each MPL-2.0 module is publicly available at
 
 ## Permissive Dependencies
 
-All remaining compiled-in Go modules (including `golang.org/x/*`, AWS SDK for Go v2, Google API Go Client, `pkg/sftp`, `klauspost/compress`, `zeebo/blake3`, `rfjakob/eme`, `prometheus/client_golang`, `go.opentelemetry.io/otel`, etc.) are licensed under permissive licenses (**MIT**, **Apache-2.0**, **BSD-2-Clause**, **BSD-3-Clause**, **ISC**, or **CC0-1.0**).
+All remaining compiled-in Go modules (including `github.com/klauspost/reedsolomon`, `golang.org/x/*`, AWS SDK for Go v2, Google API Go Client, `pkg/sftp`, `klauspost/compress`, `zeebo/blake3`, `rfjakob/eme`, `prometheus/client_golang`, `go.opentelemetry.io/otel`, etc.) are licensed under permissive licenses (**MIT**, **Apache-2.0**, **BSD-2-Clause**, **BSD-3-Clause**, **ISC**, or **CC0-1.0**).
 
 To inspect the exact module versions compiled into your build, run:
 

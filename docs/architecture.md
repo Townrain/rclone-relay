@@ -1,4 +1,4 @@
-# Rclone Relay 架构设计文档（v0.2）
+# Rclone Relay 架构设计文档（v0.3）
 
 ## 1. 背景与设计约束
 
@@ -22,10 +22,12 @@ cmd/rclone-relay/              统一单文件原生 GUI + CLI 入口（含 .sys
 │   └── http_gateway.go        OpenList / 通用 HTTP 网关适配器（探活 + 启动钩子）
 ├── internal/rclone/           内置 rclone v1.76.1 Go 库封装（16 核心后端、纯内存 Storage、官方配置加解密、进程内流式 IO 与限速）
 ├── internal/engine/           核心引擎（100% 不感知 OpenList 或具体网盘，零子进程、零 --rc 端口）
-│   ├── plan.go                纯函数分片规划器 BuildSlicePlan
+│   ├── plan.go                纯函数分片与 RS 纠删冗余规划器 BuildSlicePlan
+│   ├── verify.go              双哈希流式回读、HTTP Range 区间抽检与 MD5/SHA-256 核验
+│   ├── erasure.go             系统码 Reed-Solomon 零临时盘编码器与自动自愈还原引擎
 │   ├── safety.go              防误删安全闸门 CheckSafeToDelete（支持 Windows ReparsePoint）
-│   ├── upload.go              进程内直传 + SectionReader 流式 RcatSize 分卷 + 断点续传 + 两段式回读校验 + 本地回执
-│   ├── restore.go             零临时盘流式还原（ListSliceGroups + 连续性检查 + NewReOpen 直拼 + MD5）
+│   ├── upload.go              进程内直传 + SectionReader 流式分卷 + 双哈希断点续传 + RS 纠删片 + 远端清单
+│   ├── restore.go             零临时盘流式还原（按 FileName 分组 + 尾部缺片拦截 + 自动 RS 自愈）
 │   ├── doctor.go              通用环境自检（含内置引擎、完整性级别与可选孤儿分片体检）
 │   └── cleanup.go             公用机运行期痕量清理
 └── internal/nativeui/         纯 Go 零 CGO 原生 Win32 桌面界面（app / controls / actions / paint / layout / theme / password / win32 模块化拆分）
@@ -59,7 +61,9 @@ type Provider interface {
 - `hard_max_slice > 0` 时自动校验 `slice_size <= hard_max_slice`（例如 OpenList 网关预设设为 `8G`，直连 S3 预设设为 `0` 不限）。
 - 上传阶段通过 `io.NewSectionReader(file, part.Offset, part.Length)` 绑定每片精确偏移，从结构上杜绝部分续传时文件指针错位问题。
 - 分片采用自描述命名 `<base>.part001of015<ext>`（还原端同时向后兼容旧格式 `<base>.part001<ext>`），在无云端清单文件的前提下也能可靠识别尾部缺片与中途变更分片大小导致的方案冲突。
-- 上传阶段边传边计算整文件流式 MD5（利用 `crypto/md5` 状态快照确保重试不重复喂字节、零二次读盘），并在每片校验通过后原子更新本地渐进回执（`logs/receipts/<文件名>.receipt.json`，含整文件 `file_md5` 与各片已校验 MD5），确保完整模式断点续传可核验哈希且不浪费下载流量。
+- 上传阶段边传边单遍双算整文件 MD5 与 SHA-256（利用状态快照确保重试不重复喂字节、零二次读盘），并在每片校验通过后原子更新本地渐进回执（`logs/receipts/<文件名>.receipt.json`），全部完成后写入约 2 KB 的远端明文清单 `<文件名>.relay.json`（支持跨机续传与自动 SHA-256 校验）。
+- 校验支持 4 档：`full`（远端 MD5 或流式全量回读 SHA-256）、`sample`（单对象直接 `StatRemote` 绕过目录缓存 + 首尾与随机 2 处 1 MiB Range 抽检）、`quick`（单对象 `StatRemote` 大小校验）、`none`。
+- 可选系统码 Reed-Solomon 纠删冗余（`parity_shards = 1..32`）：原始 `K` 个数据分片 100% 保持原样（零格式锁定），`parityShardReaderAt` 以 256 KiB 条带实时流式算出 `P` 个校验片（`< 1 MiB` 内存、零临时盘）；还原时如遇任意 `<= P` 片缺失或静默损坏，自动切换至 `restoreWithErasureHeal` 通过 `os.File.WriteAt` 单遍流式无损重建，同时按清单校验每个参与重建的分片 SHA-256，剔除损坏分片并尝试其他组合。
 
 ### 3.3 内置 rclone 引擎与纯内存密钥模型（`internal/rclone/`）
 

@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -31,19 +32,24 @@ type RemoteSlice struct {
 }
 
 type SliceGroup struct {
-	BaseName      string        `json:"base_name"`
-	Ext           string        `json:"ext"`
-	SuggestedName string        `json:"suggested_name"`
-	Count         int           `json:"count"`
-	ExpectedCount int           `json:"expected_count,omitempty"`
-	MaxNumber     int           `json:"max_number"`
-	TotalBytes    int64         `json:"total_bytes"`
-	Complete      bool          `json:"complete"`
-	LegacyFormat  bool          `json:"legacy_format,omitempty"`
-	MissingParts  []int         `json:"missing_parts"`
-	DupParts      []int         `json:"dup_parts"`
-	MixedTotals   []int         `json:"mixed_totals,omitempty"`
-	Parts         []RemoteSlice `json:"parts"`
+	BaseName       string        `json:"base_name"`
+	Ext            string        `json:"ext"`
+	SuggestedName  string        `json:"suggested_name"`
+	Count          int           `json:"count"`
+	ExpectedCount  int           `json:"expected_count,omitempty"`
+	MaxNumber      int           `json:"max_number"`
+	TotalBytes     int64         `json:"total_bytes"`
+	Complete       bool          `json:"complete"`
+	LegacyFormat   bool          `json:"legacy_format,omitempty"`
+	HasManifest    bool          `json:"has_manifest,omitempty"`
+	ParityCount    int           `json:"parity_count,omitempty"`
+	ExpectedParity int           `json:"expected_parity,omitempty"`
+	HealPossible   bool          `json:"heal_possible,omitempty"`
+	MissingParts   []int         `json:"missing_parts"`
+	DupParts       []int         `json:"dup_parts"`
+	MixedTotals    []int         `json:"mixed_totals,omitempty"`
+	Parts          []RemoteSlice `json:"parts"`
+	ParityParts    []RemoteSlice `json:"parity_parts,omitempty"`
 }
 
 type RestoreRequest struct {
@@ -51,21 +57,25 @@ type RestoreRequest struct {
 	RemoteDir   string
 	BaseName    string
 	OutputPath  string
-	ExpectedMD5 string
+	ExpectedMD5 string // Accepts either 32-hex MD5 or 64-hex SHA-256 (auto-detected)
 	StallSec    int
 }
 
 type RestoreResult struct {
-	BaseName   string
-	OutputPath string
-	PartCount  int
-	TotalBytes int64
-	MD5        string
-	Elapsed    time.Duration
+	BaseName    string
+	OutputPath  string
+	PartCount   int
+	TotalBytes  int64
+	MD5         string
+	SHA256      string
+	Healed      bool
+	HealedParts []int
+	Elapsed     time.Duration
 }
 
 // ListSliceGroups inspects remoteDir and groups *.partNNNofMMM* / *.partNNN* files
-// by (BaseName + Ext) with strict continuity, tail-truncation, and mixed-plan checks.
+// by (BaseName + Ext), associating any RS parity shards (*.parityNNNofPPP.rs) and
+// remote manifests (*.relay.json) with strict continuity, tail-truncation, and self-heal checks.
 func ListSliceGroups(ctx context.Context, client *rclone.Client, remoteDir string) ([]SliceGroup, error) {
 	entries, err := client.LsfFiles(ctx, remoteDir)
 	if err != nil {
@@ -73,61 +83,108 @@ func ListSliceGroups(ctx context.Context, client *rclone.Client, remoteDir strin
 	}
 
 	type acc struct {
-		base  string
-		ext   string
-		parts []RemoteSlice
+		base           string
+		ext            string
+		parts          []RemoteSlice
+		parityParts    []RemoteSlice
+		expectedParity int
+		hasManifest    bool
 	}
-	byKey := map[string]*acc{}
-	for _, e := range entries {
-		m := partFileRe.FindStringSubmatch(e.Path)
-		if m == nil {
-			continue
-		}
-		num, err := strconv.Atoi(m[2])
-		if err != nil || num <= 0 {
-			continue
-		}
-		var declTotal int
-		if m[3] != "" {
-			dt, dtErr := strconv.Atoi(m[3])
-			if dtErr != nil || dt <= 0 {
-				continue
-			}
-			declTotal = dt
-		}
-		base := m[1]
-		ext := m[4]
-		key := base + "\x00" + ext
-		a, ok := byKey[key]
+	byName := map[string]*acc{}
+	getAcc := func(suggested, base, ext string) *acc {
+		a, ok := byName[suggested]
 		if !ok {
 			a = &acc{base: base, ext: ext}
-			byKey[key] = a
+			byName[suggested] = a
 		}
-		a.parts = append(a.parts, RemoteSlice{
-			Name:          e.Path,
-			Number:        num,
-			DeclaredTotal: declTotal,
-			Bytes:         e.Size,
-		})
+		return a
 	}
 
-	keys := make([]string, 0, len(byKey))
-	for k := range byKey {
-		keys = append(keys, k)
+	manifestFiles := map[string]bool{}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Path, ".relay.json") {
+			orig := strings.TrimSuffix(e.Path, ".relay.json")
+			if orig != "" {
+				manifestFiles[orig] = true
+			}
+			continue
+		}
+		if pm := parityFileRe.FindStringSubmatch(e.Path); pm != nil {
+			num, e1 := strconv.Atoi(pm[2])
+			tot, e2 := strconv.Atoi(pm[3])
+			if e1 != nil || e2 != nil || num <= 0 || tot <= 0 {
+				continue
+			}
+			suggested := pm[1]
+			ext := filepath.Ext(suggested)
+			base := strings.TrimSuffix(suggested, ext)
+			a := getAcc(suggested, base, ext)
+			a.parityParts = append(a.parityParts, RemoteSlice{
+				Name:          e.Path,
+				Number:        num,
+				DeclaredTotal: tot,
+				Bytes:         e.Size,
+			})
+			if tot > a.expectedParity {
+				a.expectedParity = tot
+			}
+			continue
+		}
+		if m := partFileRe.FindStringSubmatch(e.Path); m != nil {
+			num, err := strconv.Atoi(m[2])
+			if err != nil || num <= 0 {
+				continue
+			}
+			var declTotal int
+			if m[3] != "" {
+				dt, dtErr := strconv.Atoi(m[3])
+				if dtErr != nil || dt <= 0 {
+					continue
+				}
+				declTotal = dt
+			}
+			base := m[1]
+			ext := m[4]
+			suggested := base + ext
+			a := getAcc(suggested, base, ext)
+			a.parts = append(a.parts, RemoteSlice{
+				Name:          e.Path,
+				Number:        num,
+				DeclaredTotal: declTotal,
+				Bytes:         e.Size,
+			})
+		}
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		ai, aj := byKey[keys[i]], byKey[keys[j]]
-		return (ai.base + ai.ext) < (aj.base + aj.ext)
-	})
 
-	groups := make([]SliceGroup, 0, len(keys))
-	for _, key := range keys {
-		a := byKey[key]
+	for name, a := range byName {
+		if manifestFiles[name] {
+			a.hasManifest = true
+		}
+	}
+
+	names := make([]string, 0, len(byName))
+	for k, a := range byName {
+		// Only list groups that have at least one data slice or parity slice
+		if len(a.parts) > 0 || len(a.parityParts) > 0 {
+			names = append(names, k)
+		}
+	}
+	sort.Strings(names)
+
+	groups := make([]SliceGroup, 0, len(names))
+	for _, suggested := range names {
+		a := byName[suggested]
 		sort.Slice(a.parts, func(i, j int) bool {
 			if a.parts[i].Number != a.parts[j].Number {
 				return a.parts[i].Number < a.parts[j].Number
 			}
 			return a.parts[i].Name < a.parts[j].Name
+		})
+		sort.Slice(a.parityParts, func(i, j int) bool {
+			if a.parityParts[i].Number != a.parityParts[j].Number {
+				return a.parityParts[i].Number < a.parityParts[j].Number
+			}
+			return a.parityParts[i].Name < a.parityParts[j].Name
 		})
 
 		seen := map[int]int{}
@@ -182,30 +239,46 @@ func ListSliceGroups(ctx context.Context, client *rclone.Client, remoteDir strin
 			len(mixedTotals) == 0 &&
 			len(a.parts) == targetTotal &&
 			(declaredTotal == 0 || maxNum == declaredTotal)
+
+		uniqueData := len(seen)
+		healPossible := !complete &&
+			a.hasManifest &&
+			len(a.parityParts) > 0 &&
+			len(mixedTotals) == 0 &&
+			len(dups) == 0 &&
+			declaredTotal > 0 &&
+			uniqueData+len(a.parityParts) >= declaredTotal
+
 		groups = append(groups, SliceGroup{
-			BaseName:      a.base,
-			Ext:           a.ext,
-			SuggestedName: a.base + a.ext,
-			Count:         len(a.parts),
-			ExpectedCount: declaredTotal,
-			MaxNumber:     maxNum,
-			TotalBytes:    totalBytes,
-			Complete:      complete,
-			LegacyFormat:  legacyFormat,
-			MissingParts:  missing,
-			DupParts:      dups,
-			MixedTotals:   mixedTotals,
-			Parts:         a.parts,
+			BaseName:       a.base,
+			Ext:            a.ext,
+			SuggestedName:  suggested,
+			Count:          len(a.parts),
+			ExpectedCount:  declaredTotal,
+			MaxNumber:      maxNum,
+			TotalBytes:     totalBytes,
+			Complete:       complete,
+			LegacyFormat:   legacyFormat,
+			HasManifest:    a.hasManifest,
+			ParityCount:    len(a.parityParts),
+			ExpectedParity: a.expectedParity,
+			HealPossible:   healPossible,
+			MissingParts:   missing,
+			DupParts:       dups,
+			MixedTotals:    mixedTotals,
+			Parts:          a.parts,
+			ParityParts:    a.parityParts,
 		})
 	}
 	return groups, nil
 }
 
-// Restore streams remote slices directly into output.assembling (zero temp disk), verifies continuity & MD5,
-// and atomically renames into req.OutputPath on full success.
+// Restore streams remote slices directly into output.assembling (zero temp disk), verifies continuity,
+// SHA-256 & MD5, automatically invokes systematic Reed-Solomon self-healing when slices are missing or
+// silently corrupted (if parity shards + manifest exist), and atomically renames into req.OutputPath.
 func Restore(ctx context.Context, client *rclone.Client, req RestoreRequest, onProgress func(ProgressSnapshot)) (RestoreResult, error) {
 	startedAt := time.Now()
-	logs := NewLogRing(150)
+	logs := NewLogRing(180)
 
 	emit := func(snap ProgressSnapshot) {
 		snap.TaskID = req.TaskID
@@ -250,13 +323,12 @@ func Restore(ctx context.Context, client *rclone.Client, req RestoreRequest, onP
 		return fail(0, err)
 	}
 	if len(groups) == 0 {
-		return fail(0, fmt.Errorf("远端目录 %s 中没有找到任何 partNNN 分片文件", remoteClean))
+		return fail(0, fmt.Errorf("远端目录 %s 中没有找到任何分片文件", remoteClean))
 	}
 
 	var chosen *SliceGroup
 	bn := strings.TrimSpace(req.BaseName)
 	if bn != "" {
-		// Prefer exact SuggestedName match (e.g. "backup.iso"), fall back to unambiguous BaseName match ("backup").
 		for i := range groups {
 			if groups[i].SuggestedName == bn {
 				chosen = &groups[i]
@@ -297,20 +369,30 @@ func Restore(ctx context.Context, client *rclone.Client, req RestoreRequest, onP
 		return fail(0, fmt.Errorf("远端目录存在多个文件的分片，请指定文件名（候选: %s）", strings.Join(names, ", ")))
 	}
 
-	if !chosen.Complete {
+	// Load optional remote .relay.json manifest (provides per-shard SHA-256 & RS self-heal metadata).
+	var manifest *RemoteManifest
+	if chosen.HasManifest {
+		if m, mErr := loadRemoteManifest(ctx, client, remoteClean, chosen.SuggestedName); mErr == nil {
+			manifest = m
+			logs.Add("已加载远端校验清单 %s（数据片 %d，纠删片 %d，SHA-256: %s…）",
+				manifestFileName(chosen.SuggestedName), m.DataShards, m.ParityShards, shortHash(m.FileSHA256))
+		} else {
+			logs.Add("警告：读取远端校验清单失败，将按纯分片模式处理: %v", mErr)
+		}
+	}
+
+	canHeal := manifest != nil && manifest.ParityShards > 0 && len(chosen.ParityParts) > 0 && len(chosen.MixedTotals) == 0 && len(chosen.DupParts) == 0
+	if !chosen.Complete && !canHeal {
 		if len(chosen.MixedTotals) > 0 {
 			return fail(chosen.TotalBytes, fmt.Errorf("分片总片数声明冲突（%s，混杂了不同分片方案的总片数: %v），拒绝拼接，请先清理旧分片",
 				chosen.SuggestedName, chosen.MixedTotals))
 		}
-		return fail(chosen.TotalBytes, fmt.Errorf("分片不完整，拒绝拼接（%s，实有 %d / 声明 %d 片，缺片: %v，重复片: %v）",
+		return fail(chosen.TotalBytes, fmt.Errorf("分片不完整且无可自愈纠删片，拒绝拼接（%s，实有 %d / 声明 %d 片，缺片: %v，重复片: %v）",
 			chosen.SuggestedName, chosen.Count, chosen.ExpectedCount, chosen.MissingParts, chosen.DupParts))
 	}
-	if chosen.LegacyFormat && strings.TrimSpace(req.ExpectedMD5) == "" {
-		logs.Add("提示：该组为旧格式 *.partNNN 分片（不含总片数标记），建议填写期望 MD5 以防止尾部缺片")
+	if chosen.LegacyFormat && strings.TrimSpace(req.ExpectedMD5) == "" && manifest == nil {
+		logs.Add("提示：该组为旧格式 *.partNNN 分片（不含总片数标记），建议填写期望 MD5/SHA-256 以防止尾部缺片")
 	}
-
-	logs.Add("开始流式还原 %s（共 %d 片，%s）-> %s",
-		chosen.SuggestedName, chosen.Count, config.FormatBytes(chosen.TotalBytes), outPath)
 
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		return fail(chosen.TotalBytes, fmt.Errorf("创建输出目录失败: %w", err))
@@ -330,114 +412,191 @@ func Restore(ctx context.Context, client *rclone.Client, req RestoreRequest, onP
 		}
 	}()
 
-	tracker := NewSpeedTracker(chosen.TotalBytes, req.StallSec)
-	totalHash := md5.New()
-	buf := make([]byte, 1024*1024)
-	lastEmit := time.Now()
+	var finalHP HashPair
+	var finalTotalBytes int64 = chosen.TotalBytes
+	var finalPartCount int = chosen.Count
+	var healed bool
+	var healedParts []int
 
-	for i, part := range chosen.Parts {
-		if err := ctx.Err(); err != nil {
-			return fail(chosen.TotalBytes, err)
+	// Path A: Missing data slices upfront -> jump directly into Reed-Solomon self-healing!
+	if !chosen.Complete && canHeal {
+		finalTotalBytes = manifest.TotalBytes
+		finalPartCount = manifest.DataShards
+		hp, hParts, hErr := restoreWithErasureHeal(ctx, client, remoteClean, chosen, manifest, outFile, nil, req.StallSec, logs, emit)
+		if hErr != nil {
+			return fail(finalTotalBytes, hErr)
 		}
-		idx := i + 1
-		remoteFile := remoteClean + "/" + part.Name
-		logs.Add("[%d/%d] 正在拉取 %s (%s)…", idx, chosen.Count, part.Name, config.FormatBytes(part.Bytes))
+		finalHP = hp
+		healed = true
+		healedParts = hParts
+	} else {
+		// Path B: Fast sequential streaming restore across all K data slices
+		logs.Add("开始流式还原 %s（共 %d 片，%s）-> %s",
+			chosen.SuggestedName, chosen.Count, config.FormatBytes(chosen.TotalBytes), outPath)
 
-		rc, err := client.OpenRemote(ctx, remoteFile)
-		if err != nil {
-			return fail(chosen.TotalBytes, fmt.Errorf("打开分片 %s 读取流失败: %w", part.Name, err))
-		}
+		tracker := NewSpeedTracker(chosen.TotalBytes, req.StallSec)
+		totalMD5 := md5.New()
+		totalSHA := sha256.New()
+		buf := make([]byte, 1024*1024)
+		lastEmit := time.Now()
+		knownBad := map[int]bool{}
+		var fastPathErr error
 
-		partHash := md5.New()
-		var partWritten int64
-		var readErr error
-		for {
-			n, rErr := rc.Read(buf)
-			if n > 0 {
-				if _, wErr := outFile.Write(buf[:n]); wErr != nil {
-					readErr = wErr
+		for i, part := range chosen.Parts {
+			if err := ctx.Err(); err != nil {
+				return fail(chosen.TotalBytes, err)
+			}
+			idx := i + 1
+			remoteFile := remoteClean + "/" + part.Name
+			logs.Add("[%d/%d] 正在拉取 %s (%s)…", idx, chosen.Count, part.Name, config.FormatBytes(part.Bytes))
+
+			rc, err := client.OpenRemote(ctx, remoteFile)
+			if err != nil {
+				knownBad[i] = true
+				fastPathErr = fmt.Errorf("打开分片 %s 读取流失败: %w", part.Name, err)
+				break
+			}
+
+			partMD5 := md5.New()
+			partSHA := sha256.New()
+			var partWritten int64
+			var readErr error
+			for {
+				n, rErr := rc.Read(buf)
+				if n > 0 {
+					if _, wErr := outFile.Write(buf[:n]); wErr != nil {
+						readErr = wErr
+						break
+					}
+					_, _ = totalMD5.Write(buf[:n])
+					_, _ = totalSHA.Write(buf[:n])
+					_, _ = partMD5.Write(buf[:n])
+					_, _ = partSHA.Write(buf[:n])
+					partWritten += int64(n)
+					tracker.AddBytes(int64(n))
+
+					if time.Since(lastEmit) >= 400*time.Millisecond {
+						lastEmit = time.Now()
+						done, pct, spd, eta, stalled := tracker.Sample()
+						sp := 0.0
+						if part.Bytes > 0 {
+							sp = float64(partWritten) / float64(part.Bytes) * 100.0
+						}
+						emit(ProgressSnapshot{
+							Phase: "restore", Active: true,
+							TotalBytes: chosen.TotalBytes, DoneBytes: done, Percent: pct,
+							SpeedBps: spd, EtaSec: eta, Stalled: stalled,
+							SliceIndex: idx, SliceTotal: chosen.Count, SliceName: part.Name,
+							SliceBytes: part.Bytes, SliceDone: partWritten, SlicePercent: sp,
+							Message: fmt.Sprintf("正在流式还原分片 %d/%d：%s", idx, chosen.Count, part.Name),
+						})
+					}
+				}
+				if rErr == io.EOF {
 					break
 				}
-				_, _ = totalHash.Write(buf[:n])
-				_, _ = partHash.Write(buf[:n])
-				partWritten += int64(n)
-				tracker.AddBytes(int64(n))
-
-				if time.Since(lastEmit) >= 400*time.Millisecond {
-					lastEmit = time.Now()
-					done, pct, spd, eta, stalled := tracker.Sample()
-					sp := 0.0
-					if part.Bytes > 0 {
-						sp = float64(partWritten) / float64(part.Bytes) * 100.0
-					}
-					emit(ProgressSnapshot{
-						Phase: "restore", Active: true,
-						TotalBytes: chosen.TotalBytes, DoneBytes: done, Percent: pct,
-						SpeedBps: spd, EtaSec: eta, Stalled: stalled,
-						SliceIndex: idx, SliceTotal: chosen.Count, SliceName: part.Name,
-						SliceBytes: part.Bytes, SliceDone: partWritten, SlicePercent: sp,
-						Message: fmt.Sprintf("正在流式还原分片 %d/%d：%s", idx, chosen.Count, part.Name),
-					})
+				if rErr != nil {
+					readErr = rErr
+					break
 				}
 			}
-			if rErr == io.EOF {
+			closeErr := rc.Close()
+			if ctx.Err() != nil {
+				return fail(chosen.TotalBytes, ctx.Err())
+			}
+			if readErr != nil || closeErr != nil || partWritten != part.Bytes {
+				knownBad[i] = true
+				if readErr != nil {
+					fastPathErr = fmt.Errorf("分片 %s 读取/写入失败: %w", part.Name, readErr)
+				} else if closeErr != nil {
+					fastPathErr = fmt.Errorf("关闭分片 %s 读取流失败: %w", part.Name, closeErr)
+				} else {
+					fastPathErr = fmt.Errorf("分片 %s 字节数不符（期望 %d / 实得 %d），可能中途断流", part.Name, part.Bytes, partWritten)
+				}
 				break
 			}
-			if rErr != nil {
-				readErr = rErr
-				break
+
+			gotPartSHA := hex.EncodeToString(partSHA.Sum(nil))
+			if manifest != nil && i < len(manifest.DataSlices) && manifest.DataSlices[i].SHA256 != "" {
+				if gotPartSHA != manifest.DataSlices[i].SHA256 {
+					knownBad[i] = true
+					fastPathErr = fmt.Errorf("分片 %s SHA-256 校验失败（静默损坏，期望 %s / 实得 %s）",
+						part.Name, shortHash(manifest.DataSlices[i].SHA256), shortHash(gotPartSHA))
+					break
+				}
+			}
+			logs.Add("[%d/%d] %s 完成 (sha256=%s…)", idx, chosen.Count, part.Name, shortHash(gotPartSHA))
+		}
+
+		// Automatic fallback to Reed-Solomon self-healing when an in-place slice read fails or is silently corrupted!
+		if fastPathErr != nil {
+			if canHeal {
+				logs.Add("常规拉取发现损坏/断流（%v），自动切换至 Reed-Solomon 纠删自愈…", fastPathErr)
+				finalTotalBytes = manifest.TotalBytes
+				finalPartCount = manifest.DataShards
+				hp, hParts, hErr := restoreWithErasureHeal(ctx, client, remoteClean, chosen, manifest, outFile, knownBad, req.StallSec, logs, emit)
+				if hErr != nil {
+					return fail(finalTotalBytes, fmt.Errorf("%v；且纠删自愈失败: %w", fastPathErr, hErr))
+				}
+				finalHP = hp
+				healed = true
+				healedParts = hParts
+			} else {
+				return fail(chosen.TotalBytes, fastPathErr)
+			}
+		} else {
+			if err := outFile.Sync(); err != nil {
+				return fail(chosen.TotalBytes, fmt.Errorf("刷盘失败: %w", err))
+			}
+			finalHP = HashPair{
+				MD5:    hex.EncodeToString(totalMD5.Sum(nil)),
+				SHA256: hex.EncodeToString(totalSHA.Sum(nil)),
 			}
 		}
-
-		closeErr := rc.Close()
-		if ctx.Err() != nil {
-			return fail(chosen.TotalBytes, ctx.Err())
-		}
-		if readErr != nil {
-			return fail(chosen.TotalBytes, fmt.Errorf("分片 %s 读取/写入失败: %w", part.Name, readErr))
-		}
-		if closeErr != nil {
-			return fail(chosen.TotalBytes, fmt.Errorf("关闭分片 %s 读取流失败: %w", part.Name, closeErr))
-		}
-		if partWritten != part.Bytes {
-			return fail(chosen.TotalBytes, fmt.Errorf("分片 %s 字节数不符（期望 %d / 实得 %d），可能中途断流", part.Name, part.Bytes, partWritten))
-		}
-		logs.Add("[%d/%d] %s 完成 (md5=%s)", idx, chosen.Count, part.Name, hex.EncodeToString(partHash.Sum(nil)))
 	}
 
-	if err := outFile.Sync(); err != nil {
-		return fail(chosen.TotalBytes, fmt.Errorf("刷盘失败: %w", err))
-	}
 	if err := outFile.Close(); err != nil {
-		return fail(chosen.TotalBytes, fmt.Errorf("关闭输出文件失败: %w", err))
+		return fail(finalTotalBytes, fmt.Errorf("关闭输出文件失败: %w", err))
 	}
 
-	finalMD5 := hex.EncodeToString(totalHash.Sum(nil))
-	if exp := strings.ToLower(strings.TrimSpace(req.ExpectedMD5)); exp != "" {
-		if finalMD5 != exp {
-			return fail(chosen.TotalBytes, fmt.Errorf("还原文件 MD5 不一致（实得 %s / 期望 %s），已拒绝覆盖目标文件", finalMD5, exp))
-		}
-		logs.Add("完整 MD5 校验通过: %s", finalMD5)
+	// Verify against remote manifest whole-file digest (if present) AND caller-supplied ExpectedMD5 / SHA-256
+	if manifest != nil && manifest.FileSHA256 != "" && finalHP.SHA256 != manifest.FileSHA256 {
+		return fail(finalTotalBytes, fmt.Errorf("还原文件与远端清单 SHA-256 不一致（实得 %s / 清单 %s），已拒绝覆盖目标文件", finalHP.SHA256, manifest.FileSHA256))
+	}
+	if err := VerifyExpectedHash(req.ExpectedMD5, finalHP.MD5, finalHP.SHA256); err != nil {
+		return fail(finalTotalBytes, err)
+	}
+	if strings.TrimSpace(req.ExpectedMD5) != "" {
+		logs.Add("期望哈希校验通过: MD5=%s | SHA-256=%s", finalHP.MD5, finalHP.SHA256)
 	}
 
 	if err := os.Rename(tmpOut, outPath); err != nil {
-		return fail(chosen.TotalBytes, fmt.Errorf("原子替换目标文件失败: %w", err))
+		return fail(finalTotalBytes, fmt.Errorf("原子替换目标文件失败: %w", err))
 	}
 	cleanupTmp = false
 
-	logs.Add("还原完成：%s (%s, md5=%s, 耗时 %s)", outPath, config.FormatBytes(chosen.TotalBytes), finalMD5, time.Since(startedAt).Round(time.Millisecond))
+	healMsg := ""
+	if healed {
+		healMsg = fmt.Sprintf("（RS 自愈重建片 %v）", healedParts)
+	}
+	logs.Add("还原完成%s：%s (%s, md5=%s, sha256=%s, 耗时 %s)",
+		healMsg, outPath, config.FormatBytes(finalTotalBytes), finalHP.MD5, finalHP.SHA256, time.Since(startedAt).Round(time.Millisecond))
 	emit(ProgressSnapshot{
 		Phase: "done", Active: false,
-		TotalBytes: chosen.TotalBytes, DoneBytes: chosen.TotalBytes, Percent: 100,
-		SliceIndex: chosen.Count, SliceTotal: chosen.Count, SlicePercent: 100,
-		MD5: finalMD5, Message: fmt.Sprintf("流式还原完成（MD5: %s）", finalMD5),
+		TotalBytes: finalTotalBytes, DoneBytes: finalTotalBytes, Percent: 100,
+		SliceIndex: finalPartCount, SliceTotal: finalPartCount, SlicePercent: 100,
+		MD5: finalHP.MD5, SHA256: finalHP.SHA256,
+		Message: fmt.Sprintf("流式还原完成%s（SHA-256: %s…）", healMsg, shortHash(finalHP.SHA256)),
 	})
 	return RestoreResult{
-		BaseName:   chosen.BaseName,
-		OutputPath: outPath,
-		PartCount:  chosen.Count,
-		TotalBytes: chosen.TotalBytes,
-		MD5:        finalMD5,
-		Elapsed:    time.Since(startedAt),
+		BaseName:    chosen.BaseName,
+		OutputPath:  outPath,
+		PartCount:   finalPartCount,
+		TotalBytes:  finalTotalBytes,
+		MD5:         finalHP.MD5,
+		SHA256:      finalHP.SHA256,
+		Healed:      healed,
+		HealedParts: healedParts,
+		Elapsed:     time.Since(startedAt),
 	}, nil
 }

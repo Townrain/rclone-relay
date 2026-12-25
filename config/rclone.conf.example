@@ -2,9 +2,11 @@
 #  rclone.conf 配置模板（复制为 rclone.conf 并填入真实凭据）
 #  重要：真实 rclone.conf 已被 .gitignore 排除，切勿提交到仓库！
 #
-#  层序示例：mychunk (chunker) -> mycrypt (crypt) -> mywebdav (webdav)
-#  注意：chunker 仅对「严格大于 chunk_size」且被实际切片的文件返回 md5；
-#        小于等于 chunk_size 的文件 md5sum 返回空串，需配合流式回读校验。
+#  推荐层序：mycrypt (crypt) -> mywebdav (webdav)
+#  说明：Rclone Relay 自身外层已按您设定的分片大小（如 4G / 7G）进行
+#        零临时盘粗切片，一般无需再叠一层 rclone chunker（避免 chunker
+#        的孤儿临时块、重命名额外请求与 119 字符文件名缩水问题）。
+#        若您已有老的 chunker 远端，内置库同样保持完全兼容。
 # ============================================================
 
 [mywebdav]
@@ -21,8 +23,3 @@ filename_encryption = standard
 directory_name_encryption = true
 password = <请用 rclone obscure 加密后的主加密密码（丢失将永久无法解密）>
 password2 = <请用 rclone obscure 加密后的盐值（可选但强烈建议设置）>
-
-[mychunk]
-type = chunker
-remote = mycrypt:
-chunk_size = 2G

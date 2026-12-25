@@ -260,7 +260,13 @@ func (a *App) paintTelemetryContent(hdc uintptr) {
 		}
 		parts = append(parts, s)
 	}
-	if snap.MD5 != "" {
+	if snap.SHA256 != "" {
+		s := snap.SHA256
+		if len(s) > 16 {
+			s = s[:16] + "…"
+		}
+		parts = append(parts, "SHA256: "+s)
+	} else if snap.MD5 != "" {
 		parts = append(parts, "MD5: "+snap.MD5)
 	}
 	metRect := rect{Left: left, Top: tr.Bottom + a.res.s(5), Right: right, Bottom: tr.Bottom + a.res.s(23)}
