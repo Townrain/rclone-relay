@@ -6,7 +6,7 @@
 [![Go Version](https://img.shields.io/github/go-mod/go-version/Townrain/rclone-relay?style=flat-square&logo=go&color=00ADD8)](go.mod)
 [![Embedded rclone](https://img.shields.io/badge/rclone-v1.76.1_embedded-3B82F6?style=flat-square)](https://github.com/rclone/rclone)
 [![Platform](https://img.shields.io/badge/platform-Windows_GUI_%7C_Win%2FLinux%2FmacOS_CLI-0EA5E9?style=flat-square)](#快速开始)
-[![License: MIT](https://img.shields.io/github/license/Townrain/rclone-relay?style=flat-square&color=16a34a)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/github/license/Townrain/rclone-relay?style=flat-square&color=16a34a)](LICENSE)
 
 > 单文件内置 `rclone` 的大文件加密流式分卷上传、断点续传、回读校验与零临时盘还原工具（Windows 纯原生桌面版 + 跨平台 CLI）。
 
@@ -107,4 +107,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 -Target al
 - **密钥隔离**：`config/rclone.conf`、`OpenList/`、`profiles/*.local.json` 与编译产物均已在 [.gitignore](.gitignore) 排除，二次开发或提交 PR 时切勿包含真实凭据。
 - **OAuth2 只读内存说明**：为确保公用机零落盘，`rclone.conf` 仅在内存中只读加载，不回写磁盘；若使用 OneDrive 等启用刷新令牌轮换（rotating refresh token）的 OAuth2 远端，退出后内存中的新令牌不会回写覆盖原文件。
 - **使用合规声明**：本工具仅作为开源 [rclone](https://github.com/rclone/rclone) 协议的本地客户端封装，不包含任何账号凭据、逆向接口、破解逻辑或绕过服务商认证/防滥用机制的功能。请确保仅备份与传输您合法拥有的数据，并遵守目标云存储服务商的服务条款（ToS）、共享设备管理规范及当地法律法规。
-- **第三方许可与安全披露**：本项目采用 [MIT License](LICENSE) 开源；内置编译的第三方依赖许可证与署名声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，安全漏洞披露见 [SECURITY.md](SECURITY.md)，架构细节见 [docs/architecture.md](docs/architecture.md)，版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+- **第三方许可与安全披露**：本项目采用 [GNU AGPL-3.0](LICENSE) 开源；内置编译的第三方依赖许可证与署名声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，安全漏洞披露见 [SECURITY.md](SECURITY.md)，架构细节见 [docs/architecture.md](docs/architecture.md)，版本记录见 [CHANGELOG.md](CHANGELOG.md)。

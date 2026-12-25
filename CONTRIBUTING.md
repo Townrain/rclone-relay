@@ -34,4 +34,4 @@ go run scripts/gen-rsrc.go -out cmd/rclone-relay/rsrc_windows_amd64.syso
 
 ## 许可协议
 
-向本仓库提交的代码贡献默认同意以 [MIT License](LICENSE) 发布。
+向本仓库提交的代码贡献默认同意以 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) 发布。
